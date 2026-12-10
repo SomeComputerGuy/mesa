@@ -46,6 +46,18 @@ struct poly_gs_info {
 
    /* Static topology used if shape = POLY_GS_SHAPE_STATIC_INDEXED */
    uint8_t topology[64];
+
+   /* Transform feedback setup of the pre-GS program, kept for the CPU-side
+    * emulation when all counts are static (count_words == 0). Mirrors
+    * struct poly_xfb_key in poly_nir_lower_gs.c.
+    */
+   uint8_t xfb_streams;
+   uint8_t xfb_buffers_written;
+   uint8_t xfb_buffer_to_stream[POLY_MAX_SO_BUFFERS];
+   uint16_t xfb_output_end[POLY_MAX_SO_BUFFERS];
+   int16_t xfb_static_count[POLY_MAX_VERTEX_STREAMS];
+   uint16_t xfb_invocations;
+   uint16_t xfb_vertices_per_prim;
 };
 
 bool poly_nir_lower_gs(struct nir_shader *gs, struct nir_shader **gs_count,

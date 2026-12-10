@@ -121,6 +121,8 @@ struct panfrost_streamout {
    unsigned num_targets;
 };
 
+struct panfrost_bo;
+
 struct panfrost_context {
    /* Gallium context */
    struct pipe_context base;
@@ -327,6 +329,16 @@ struct panfrost_context {
        * writes counter-clockwise triangles, so the front face flips.
        */
       bool flip_front_face;
+
+      /* Counter and tessellation-count BOs the CPU reads back per draw,
+       * reused across draws instead of allocate/free per draw. The counts
+       * BO is only reused once the draw that consumed it was waited on
+       * (idle); the counters BO is waited on every draw that uses it.
+       */
+      struct panfrost_bo *counters_bo;
+      struct panfrost_bo *tess_counts_bo;
+      size_t tess_counts_bo_size;
+      bool tess_counts_idle;
    } poly;
 };
 
@@ -528,9 +540,13 @@ struct panfrost_gs_progs {
    struct poly_gs_info info;
 
    /* Main geometry program (compute, one invocation per input primitive and
-    * instance). Writes the index buffer for dynamic topologies.
+    * instance). Writes the index buffer for dynamic topologies. When it has
+    * no side effects left after lowering (static topologies: transform
+    * feedback is written by the rasterization program), launches are
+    * skipped.
     */
    struct panfrost_uncompiled_shader *main;
+   bool main_noop;
 
    /* Optional: writes the per-primitive counts (transform feedback/queries) */
    struct panfrost_uncompiled_shader *count;

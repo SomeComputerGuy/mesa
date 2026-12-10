@@ -667,6 +667,8 @@ panfrost_destroy(struct pipe_context *pipe)
 
    panfrost_passthrough_gs_cache_destroy(panfrost);
    panfrost_lowered_progs_cache_destroy(panfrost);
+   panfrost_bo_unreference(panfrost->poly.counters_bo);
+   panfrost_bo_unreference(panfrost->poly.tess_counts_bo);
    pan_screen(pipe->screen)->vtbl.context_cleanup(panfrost);
 
    if (dev->arch >= 10) {

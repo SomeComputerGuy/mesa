@@ -914,6 +914,55 @@ panfrost_lowered_progs_cache_destroy(struct panfrost_context *ctx)
    ctx->lowered_unused_count = 0;
 }
 
+/* Whether a lowered GS main program has no side effects left: all shader
+ * stores and atomics were stripped, and only an index buffer write (dynamic
+ * topologies) would remain as a store. Such a program computes values nobody
+ * reads (transform feedback is written by the rasterization program), so its
+ * launches are skipped.
+ */
+static bool
+panfrost_gs_main_is_noop(nir_shader *nir)
+{
+   nir_foreach_function(func, nir) {
+      if (func->impl == NULL)
+         continue;
+
+      nir_foreach_block(block, func->impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            const nir_intrinsic_instr *intr =
+               nir_instr_as_intrinsic(instr);
+
+            switch (intr->intrinsic) {
+            case nir_intrinsic_store_global:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+            case nir_intrinsic_image_store:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
+            case nir_intrinsic_store_output:
+            case nir_intrinsic_memory_barrier:
+            case nir_intrinsic_fence_pbe_to_tex_agx:
+            case nir_intrinsic_emit_vertex:
+            case nir_intrinsic_end_primitive:
+            case nir_intrinsic_emit_primitive_poly:
+            case nir_intrinsic_printf:
+               return false;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   return true;
+}
+
 static void
 panfrost_create_gs_progs(struct panfrost_context *ctx,
                          struct panfrost_uncompiled_shader *so)
@@ -934,6 +983,7 @@ panfrost_create_gs_progs(struct panfrost_context *ctx,
                          &gs->vertex_stride);
 
    gs->main = panfrost_create_internal_shader(ctx, main_nir, true);
+   gs->main_noop = panfrost_gs_main_is_noop(main_nir);
    gs->pre_gs = panfrost_create_internal_shader(ctx, pre_gs_nir, true);
    gs->xfb = gs->info.xfb;
 

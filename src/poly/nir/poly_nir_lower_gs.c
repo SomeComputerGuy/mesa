@@ -1472,6 +1472,20 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
       }
    }
 
+   /* Keep the pre-GS setup key for the CPU emulation of statically counted
+    * draws (see poly_gs_info).
+    */
+   info->xfb_streams = key.streams;
+   info->xfb_buffers_written = key.buffers_written;
+   info->xfb_invocations = key.invocations;
+   info->xfb_vertices_per_prim = key.vertices_per_prim;
+   for (unsigned i = 0; i < ARRAY_SIZE(key.buffer_to_stream); ++i) {
+      info->xfb_buffer_to_stream[i] = key.buffer_to_stream[i];
+      info->xfb_output_end[i] = key.output_end[i];
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(key.static_count); ++i)
+      info->xfb_static_count[i] = key.static_count[i];
+
    /* Create auxiliary programs */
    *pre_gs = create_pre_gs(&key, gs->options);
    return true;

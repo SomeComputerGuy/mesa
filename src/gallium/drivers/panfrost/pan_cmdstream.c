@@ -3711,6 +3711,82 @@ panfrost_poly_read_counters(struct panfrost_context *ctx,
 }
 
 /*
+ * The pre-GS setup (poly_pre_gs in geometry.cl) for statically counted
+ * geometry shaders (count_words == 0): every input is known on the CPU, so
+ * compute the transform feedback bases, vertex limits and counters here
+ * instead of launching the one-invocation kernel. The pipeline statistics
+ * counters the kernel also increments are scratch nobody reads back.
+ * gp is the not-yet-uploaded parameter block; counters is zeroed, with the
+ * initial transform feedback offsets (in bytes) in xfb_offs[].
+ */
+static void
+panfrost_poly_pre_gs_cpu(struct poly_geometry_params *gp,
+                         struct panfrost_poly_counters *counters,
+                         const struct panfrost_gs_progs *gs)
+{
+   const struct poly_gs_info *gsi = &gs->info;
+   const unsigned vpp = gsi->xfb_vertices_per_prim;
+   uint32_t in_prims[POLY_MAX_VERTEX_STREAMS] = {0};
+   uint32_t prims[POLY_MAX_VERTEX_STREAMS] = {0};
+
+   for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i) {
+      if (!(gsi->xfb_streams & BITFIELD_BIT(i)))
+         continue;
+
+      in_prims[i] = gp->input_primitives * (uint32_t)gsi->xfb_static_count[i];
+      counters->prims_generated[i] += in_prims[i];
+   }
+
+   memcpy(prims, in_prims, sizeof(prims));
+
+   if (gsi->xfb_buffers_written) {
+      for (unsigned b = 0; b < POLY_MAX_SO_BUFFERS; ++b) {
+         if (!(gsi->xfb_buffers_written & BITFIELD_BIT(b)))
+            continue;
+
+         const uint32_t stride = gs->xfb_stride[b];
+         const uint32_t offset = counters->xfb_offs[b];
+         const unsigned stream = gsi->xfb_buffer_to_stream[b];
+
+         gp->xfb_base[b] = gp->xfb_base_original[b] + offset;
+
+         if (stride && vpp) {
+            int numer = (int)gp->xfb_size[b] + (int)stride -
+                        (int)gsi->xfb_output_end[b] - (int)offset;
+            uint32_t max_prims = numer > 0 ? numer / (stride * vpp) : 0;
+
+            prims[stream] = MIN2(prims[stream], max_prims);
+         }
+      }
+
+      bool any_overflow = false;
+
+      for (unsigned i = 0; i < POLY_MAX_VERTEX_STREAMS; ++i) {
+         if (!(gsi->xfb_streams & BITFIELD_BIT(i)))
+            continue;
+
+         bool overflow = prims[i] < in_prims[i];
+
+         gp->xfb_verts[i] = prims[i] * vpp;
+         counters->xfb_overflow[i] += overflow;
+         counters->xfb_prims[i] += prims[i];
+         any_overflow |= overflow;
+      }
+
+      counters->xfb_any_overflow += any_overflow;
+
+      for (unsigned b = 0; b < POLY_MAX_SO_BUFFERS; ++b) {
+         if (!(gsi->xfb_buffers_written & BITFIELD_BIT(b)))
+            continue;
+
+         const unsigned stream = gsi->xfb_buffer_to_stream[b];
+
+         counters->xfb_offs[b] += prims[stream] * gs->xfb_stride[b] * vpp;
+      }
+   }
+}
+
+/*
  * Geometry shaders, lowered with libpoly. A draw becomes:
  *
  *    1. the vertex shader (or the evaluation shader after tessellation) as a
@@ -3772,11 +3848,16 @@ panfrost_draw_with_gs(struct panfrost_batch *batch,
    uint64_t ctr = sink.gpu;
 
    if (xfb || queries) {
-      counters = panfrost_bo_create(dev, sizeof(struct panfrost_poly_counters),
-                                    0, "Geometry shader counters");
+      counters = ctx->poly.counters_bo;
       if (!counters) {
-         mesa_loge("failed to allocate the geometry shader counters");
-         return;
+         counters = panfrost_bo_create(dev, sizeof(struct panfrost_poly_counters),
+                                       0, "Geometry shader counters");
+         if (!counters) {
+            mesa_loge("failed to allocate the geometry shader counters");
+            return;
+         }
+
+         ctx->poly.counters_bo = counters;
       }
 
       memset(counters->ptr.cpu, 0, sizeof(struct panfrost_poly_counters));
@@ -3816,6 +3897,9 @@ panfrost_draw_with_gs(struct panfrost_batch *batch,
          panfrost_batch_write_rsrc(batch, rsrc);
       }
    }
+
+   if ((xfb || queries) && !gsi->count_words)
+      panfrost_poly_pre_gs_cpu(&gp, (struct panfrost_poly_counters *)counters->ptr.cpu, gs);
 
    /* Per-primitive counts of the count program, or one set of counters
     * without a prefix sum. The main program reads them for transform
@@ -3895,13 +3979,16 @@ panfrost_draw_with_gs(struct panfrost_batch *batch,
          batch->compute_count++;
       }
 
-      panfrost_launch_poly_compute(batch, MESA_SHADER_GEOMETRY,
-                                   panfrost_get_variant(ctx, gs->pre_gs, &key),
-                                   1, 1, 1);
+      /* Statically counted draws had the pre-GS setup done on the CPU */
+      if (gsi->count_words) {
+         panfrost_launch_poly_compute(batch, MESA_SHADER_GEOMETRY,
+                                      panfrost_get_variant(ctx, gs->pre_gs, &key),
+                                      1, 1, 1);
+      }
    }
 
    /* 3. The main geometry program: index buffer, transform feedback */
-   if (gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED || xfb) {
+   if ((gsi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED || xfb) && !gs->main_noop) {
       panfrost_launch_poly_compute(batch, MESA_SHADER_GEOMETRY,
                                    panfrost_get_variant(ctx, gs->main, &key),
                                    gs->wg_size,
@@ -4018,7 +4105,10 @@ out:
 
    if (counters) {
       panfrost_poly_read_counters(ctx, info, gs, counters, xfb, queries);
-      panfrost_bo_unreference(counters);
+
+      /* The batch that consumed a tessellation counts BO is done now */
+      if (tess)
+         ctx->poly.tess_counts_idle = true;
    }
 }
 #endif
@@ -4168,14 +4258,27 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
 
    if (exact) {
       struct panfrost_device *dev = pan_device(ctx->base.screen);
+      size_t need_B = MAX2(tcs_B + 3 * count_B, 64);
 
-      counts_bo = panfrost_bo_create(dev, MAX2(tcs_B + 3 * count_B, 64), 0,
-                                     "Tessellation counts");
-      if (!counts_bo) {
-         mesa_loge("failed to allocate the tessellation counts");
-         return;
+      counts_bo = ctx->poly.tess_counts_bo;
+      if (!counts_bo || !ctx->poly.tess_counts_idle ||
+          ctx->poly.tess_counts_bo_size < need_B) {
+         struct panfrost_bo *new_bo =
+            panfrost_bo_create(dev, need_B, 0, "Tessellation counts");
+
+         if (!new_bo) {
+            mesa_loge("failed to allocate the tessellation counts");
+            return;
+         }
+
+         if (counts_bo)
+            panfrost_bo_unreference(counts_bo);
+
+         counts_bo = ctx->poly.tess_counts_bo = new_bo;
+         ctx->poly.tess_counts_bo_size = need_B;
       }
 
+      ctx->poly.tess_counts_idle = false;
       panfrost_batch_write_bo(batch, counts_bo);
       counts_gpu = counts_bo->ptr.gpu;
    } else {
@@ -4227,23 +4330,28 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
 
    panlib_tessellate(batch, tess_grid, PANLIB_BARRIER_JM_BARRIER, ctx->poly.tp,
                      mode, POLY_TESS_MODE_COUNT);
-   panlib_tess_prefix_sum_patch(batch, panlib_1d(1),
-                                PANLIB_BARRIER_JM_BARRIER |
-                                   PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
-                                ctx->poly.tp, jobs.gpu);
-   batch->compute_count += 2;
+
+   /* One patch in the exact path: the inclusive prefix sum is the identity
+    * and no job is patched (jobs[] is zero), so skip the launch.
+    */
+   if (!exact || nr_patches > 1) {
+      panlib_tess_prefix_sum_patch(batch, panlib_1d(1),
+                                   PANLIB_BARRIER_JM_BARRIER |
+                                      PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+                                   ctx->poly.tp, jobs.gpu);
+      batch->compute_count += 2;
+   } else {
+      batch->compute_count += 1;
+   }
 
    if (exact) {
       /* Read the totals back and size the rest of the draw from them */
       batch = panfrost_poly_next_batch(ctx, info, "Tessellation counts");
-      if (!batch) {
-         panfrost_bo_unreference(counts_bo);
+      if (!batch)
          goto out;
-      }
 
       if (!panfrost_bo_wait(counts_bo, INT64_MAX, true)) {
          mesa_loge("waiting for the tessellation counts failed");
-         panfrost_bo_unreference(counts_bo);
          goto out;
       }
 
@@ -4257,7 +4365,7 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
       if (indices > max_indices || points > max_points) {
          mesa_loge("invalid tessellation counts: %zu indices, %zu points",
                    indices, points);
-         panfrost_bo_unreference(counts_bo);
+         ctx->poly.tess_counts_idle = true;
          goto out;
       }
 
@@ -4265,12 +4373,11 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
       max_points = points;
 
       if (max_indices == 0 || max_points == 0) {
-         panfrost_bo_unreference(counts_bo);
+         ctx->poly.tess_counts_idle = true;
          goto out;
       }
 
       panfrost_batch_write_bo(batch, counts_bo);
-      panfrost_bo_unreference(counts_bo);
 
       /* The new batch has not seen the 3D state of the draw yet: the
        * framebuffer masks (or the batch discards its render targets) and
