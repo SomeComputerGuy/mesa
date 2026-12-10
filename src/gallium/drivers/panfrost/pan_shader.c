@@ -943,6 +943,13 @@ panfrost_gs_main_is_noop(nir_shader *nir)
             case nir_intrinsic_ssbo_atomic:
             case nir_intrinsic_ssbo_atomic_swap:
             case nir_intrinsic_store_deref:
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap:
+            case nir_intrinsic_shared_atomic:
+            case nir_intrinsic_shared_atomic_swap:
+            case nir_intrinsic_shared_atomic_nv:
+            case nir_intrinsic_shared_atomic_swap_nv:
+            case nir_intrinsic_barrier:
             case nir_intrinsic_atomic_counter_add:
             case nir_intrinsic_atomic_counter_and:
             case nir_intrinsic_atomic_counter_comp_swap:
@@ -978,7 +985,6 @@ panfrost_gs_main_is_noop(nir_shader *nir)
             case nir_intrinsic_bindless_image_atomic:
             case nir_intrinsic_bindless_image_atomic_swap:
             case nir_intrinsic_store_output:
-            case nir_intrinsic_memory_barrier:
             case nir_intrinsic_fence_pbe_to_tex_agx:
             case nir_intrinsic_emit_vertex:
             case nir_intrinsic_end_primitive:
