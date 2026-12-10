@@ -1389,7 +1389,17 @@ panfrost_link_shader(struct pipe_context *pctx, void** handles)
    simple_mtx_lock(&fs->lock);
 
    struct panfrost_shader_key key = panfrost_default_shader_key(fs);
-   panfrost_new_variant_locked(ctx, fs, &key);
+   bool found = false;
+
+   util_dynarray_foreach(&fs->variants, struct panfrost_compiled_shader, so) {
+      if (memcmp(&key, &so->key, sizeof(key)) == 0) {
+         found = true;
+         break;
+      }
+   }
+
+   if (!found)
+      panfrost_new_variant_locked(ctx, fs, &key);
 
    simple_mtx_unlock(&fs->lock);
 }
