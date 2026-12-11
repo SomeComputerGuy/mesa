@@ -3673,6 +3673,32 @@ struct panfrost_gs_tess_input {
    unsigned index_count;
 };
 
+/* Apply a filled counters block to the query counts and the transform
+ * feedback target offsets.
+ */
+static void
+panfrost_poly_apply_counters(struct panfrost_context *ctx,
+                             const struct panfrost_gs_progs *gs,
+                             const struct panfrost_poly_counters *c, bool xfb,
+                             bool queries)
+{
+   if (queries) {
+      ctx->prims_generated += c->prims_generated[0];
+
+      if (xfb)
+         ctx->tf_prims_generated += c->xfb_prims[0];
+   }
+
+   if (xfb) {
+      for (unsigned i = 0; i < ctx->streamout.num_targets; ++i) {
+         struct pipe_stream_output_target *target = ctx->streamout.targets[i];
+
+         if (target && i < POLY_MAX_SO_BUFFERS && gs->xfb_stride[i])
+            pan_so_target(target)->offset = c->xfb_offs[i] / gs->xfb_stride[i];
+      }
+   }
+}
+
 /*
  * The CPU tracks transform feedback offsets and primitive query counts, but
  * the GPU computes them for geometry shader draws: submit the draw, wait for
@@ -3691,23 +3717,7 @@ panfrost_poly_read_counters(struct panfrost_context *ctx,
       return;
    }
 
-   const struct panfrost_poly_counters *c = bo->ptr.cpu;
-
-   if (queries) {
-      ctx->prims_generated += c->prims_generated[0];
-
-      if (xfb)
-         ctx->tf_prims_generated += c->xfb_prims[0];
-   }
-
-   if (xfb) {
-      for (unsigned i = 0; i < ctx->streamout.num_targets; ++i) {
-         struct pipe_stream_output_target *target = ctx->streamout.targets[i];
-
-         if (target && i < POLY_MAX_SO_BUFFERS && gs->xfb_stride[i])
-            pan_so_target(target)->offset = c->xfb_offs[i] / gs->xfb_stride[i];
-      }
-   }
+   panfrost_poly_apply_counters(ctx, gs, bo->ptr.cpu, xfb, queries);
 }
 
 /*
@@ -4104,7 +4114,16 @@ out:
       ctx->dirty_shader[MESA_SHADER_TESS_EVAL] = ~0;
 
    if (counters) {
-      panfrost_poly_read_counters(ctx, info, gs, counters, xfb, queries);
+      /* Statically counted draws had their counters computed on the CPU
+       * (panfrost_poly_pre_gs_cpu): no GPU job touches the counters BO, so
+       * apply them here without submitting and draining the batch. The
+       * transform feedback data itself stays fenced by the batches that
+       * wrote it, as for every other resource access.
+       */
+      if (!gsi->count_words)
+         panfrost_poly_apply_counters(ctx, gs, counters->ptr.cpu, xfb, queries);
+      else
+         panfrost_poly_read_counters(ctx, info, gs, counters, xfb, queries);
 
       /* The batch that consumed a tessellation counts BO is done now */
       if (tess)
