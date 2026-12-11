@@ -3671,6 +3671,15 @@ struct panfrost_gs_tess_input {
 
    /* Number of indices in the tessellator's index buffer */
    unsigned index_count;
+
+   /* The draw is sized for the worst case on the CPU and patched to the
+    * actual counts by the tessellation prefix sum: jobs[2] is filled with
+    * the evaluation vertex parameters, jobs[3] with the geometry
+    * parameters and jobs[4] with the rasterization vertex job here, before
+    * the batch can be submitted.
+    */
+   bool gpu_sized;
+   uint64_t *jobs;
 };
 
 /* Apply a filled counters block to the query counts and the transform
@@ -3908,7 +3917,10 @@ panfrost_draw_with_gs(struct panfrost_batch *batch,
       }
    }
 
-   if ((xfb || queries) && !gsi->count_words)
+   /* GPU-sized draws run the pre-GS kernel instead: the primitive counts
+    * were patched into gp by the tessellation prefix sum.
+    */
+   if ((xfb || queries) && !gsi->count_words && !(tess && tess->gpu_sized))
       panfrost_poly_pre_gs_cpu(&gp, (struct panfrost_poly_counters *)counters->ptr.cpu, gs);
 
    /* Per-primitive counts of the count program, or one set of counters
@@ -3964,6 +3976,11 @@ panfrost_draw_with_gs(struct panfrost_batch *batch,
       ctx->poly.vp =
          pan_pool_upload_aligned(&batch->pool.base, &vp, sizeof(vp), 64);
 
+      if (tess->gpu_sized) {
+         tess->jobs[2] = ctx->poly.vp;
+         tess->jobs[3] = gp_gpu;
+      }
+
       struct panfrost_shader_key key = {0};
       panfrost_launch_poly_compute(batch, MESA_SHADER_TESS_EVAL,
                                    panfrost_get_variant(ctx, tes_cs, &key),
@@ -3989,8 +4006,10 @@ panfrost_draw_with_gs(struct panfrost_batch *batch,
          batch->compute_count++;
       }
 
-      /* Statically counted draws had the pre-GS setup done on the CPU */
-      if (gsi->count_words) {
+      /* Statically counted draws had the pre-GS setup done on the CPU,
+       * unless the prefix sum patches the counts into gp first.
+       */
+      if (gsi->count_words || (tess && tess->gpu_sized)) {
          panfrost_launch_poly_compute(batch, MESA_SHADER_GEOMETRY,
                                       panfrost_get_variant(ctx, gs->pre_gs, &key),
                                       1, 1, 1);
@@ -4104,6 +4123,11 @@ panfrost_draw_with_gs(struct panfrost_batch *batch,
    }
    batch->vertex_barrier = false;
 
+   if (tess && tess->gpu_sized) {
+      tess->jobs[4] = batch->last_vertex_job;
+      tess->jobs[5] = gsi->max_indices;
+   }
+
 out:
    /* The vertex-stage descriptors now belong to other programs */
    panfrost_poly_restore_vs(ctx, saved_vs);
@@ -4120,7 +4144,7 @@ out:
        * transform feedback data itself stays fenced by the batches that
        * wrote it, as for every other resource access.
        */
-      if (!gsi->count_words)
+      if (!gsi->count_words && !(tess && tess->gpu_sized))
          panfrost_poly_apply_counters(ctx, gs, counters->ptr.cpu, xfb, queries);
       else
          panfrost_poly_read_counters(ctx, info, gs, counters, xfb, queries);
@@ -4232,6 +4256,23 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
          return;
    }
 
+   /* A statically counted per-primitive geometry shader whose main program
+    * has no side effects (the passthrough geometry shader for transform
+    * feedback and primitive queries), with rasterization discarded, can
+    * be sized on the GPU: worst-case buffers, the prefix sum patches the
+    * counts into the following jobs, and no batch drain reads them back.
+    * The pre-GS kernel then runs on the GPU instead of the CPU. Decided
+    * after the batch switch above, on the batch the jobs land in.
+    */
+   struct panfrost_gs_progs *gsprogs =
+      gs ? ctx->uncompiled[MESA_SHADER_GEOMETRY]->gs : NULL;
+   bool gpu_sized = gsprogs && gsprogs->main_noop && !gsprogs->count &&
+                    gsprogs->info.shape == POLY_GS_SHAPE_STATIC_PER_PRIM &&
+                    panfrost_poly_skip_rasterization(batch) &&
+                    worst_B <= PAN_TESS_BATCH_BUDGET_B;
+
+   exact = exact && !gpu_sized;
+
    int saved_vs = panfrost_poly_save_vs(ctx);
 
    enum tess_primitive_mode mode = MAX2(tcs->primitive, tes->primitive);
@@ -4341,11 +4382,11 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
                                 info->instance_count);
 
    /* 3. The tessellator */
-   struct pan_ptr jobs = pan_pool_alloc_aligned(&batch->pool.base, 16, 8);
+   struct pan_ptr jobs = pan_pool_alloc_aligned(&batch->pool.base, 48, 8);
    struct panlib_precomp_grid tess_grid = panlib_1d(nr_patches);
 
-   /* Zero job addresses: the prefix sum patches no job */
-   memset(jobs.cpu, 0, 16);
+   /* Zero job addresses: entries the draw below does not fill patch nothing */
+   memset(jobs.cpu, 0, 48);
 
    panlib_tessellate(batch, tess_grid, PANLIB_BARRIER_JM_BARRIER, ctx->poly.tp,
                      mode, POLY_TESS_MODE_COUNT);
@@ -4432,6 +4473,8 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
       const struct panfrost_gs_tess_input in = {
          .mode = out_prim,
          .index_count = max_indices,
+         .gpu_sized = gpu_sized,
+         .jobs = jobs.cpu,
       };
 
       panfrost_poly_restore_vs(ctx, saved_vs);

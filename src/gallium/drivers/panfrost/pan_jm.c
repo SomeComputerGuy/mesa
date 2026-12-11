@@ -1066,6 +1066,7 @@ GENX(jm_launch_vertex_only)(struct panfrost_batch *batch,
    }
 
    jm_emit_vertex_job(batch, info, &invocation, vertex.cpu);
+   batch->last_vertex_job = vertex.gpu;
    pan_jc_add_job(&batch->jm.jobs.vtc_jc, MALI_JOB_TYPE_VERTEX,
                   batch->vertex_barrier, false, 0, 0, &vertex, false);
 }

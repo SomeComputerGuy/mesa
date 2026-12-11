@@ -53,12 +53,32 @@ panlib_tessellate(constant struct poly_tess_params *p, uint32_t prim,
       poly_tess_tri_process(p, patch, m);
 }
 
+static inline uint
+tess_ceil_log2(uint v)
+{
+   uint n = 0;
+
+   while ((1u << n) < v)
+      ++n;
+
+   return n;
+}
+
 /*
  * After the COUNT pass: prefix sum the per-patch index and domain point
  * counts, then write the vertex count (domain points) and the index count
  * into the vertex and tiler jobs of the rasterization draw, which follow in
  * the job chain. jobs[] holds their GPU addresses (written by the CPU after
  * this job was queued). Serial: one invocation.
+ *
+ * jobs[2..4] optionally size a following geometry shader draw sized by the
+ * CPU for the worst case: jobs[2] is the evaluation-as-compute vertex
+ * parameters (its grid[0] guard limit becomes the index total), jobs[3] the
+ * geometry parameters (input primitive counts become the primitive total of
+ * the decomposed output topology, one instance) and jobs[4] the vertex-only
+ * rasterization job of a statically counted per-primitive geometry shader
+ * (its instance count becomes the primitive total, jobs[5] vertices per
+ * primitive). Zero entries are skipped.
  */
 KERNEL(1)
 panlib_tess_prefix_sum_patch(global struct poly_tess_params *p,
@@ -80,40 +100,86 @@ panlib_tess_prefix_sum_patch(global struct poly_tess_params *p,
    uint vertex_count = max(points, 1u);
    uint index_count = max(indices, 1u);
 
-   /* No jobs: the CPU reads the counts back and sizes the draw */
-   if (!jobs[0])
-      return;
+   /* jobs[0..1]: the rasterization draw without a geometry shader */
+   if (jobs[0]) {
+      if (indices == 0)
+         p->index_buffer[0] = ~0u;
 
-   if (indices == 0)
-      p->index_buffer[0] = ~0u;
+      struct mali_invocation_packed invocation;
+      pan_pack(&invocation, INVOCATION, cfg) {
+         cfg.invocations = vertex_count - 1;
+         cfg.size_y_shift = 0;
+         cfg.size_z_shift = 0;
+         cfg.workgroups_x_shift = 0;
+         cfg.workgroups_y_shift = 0;
+         cfg.workgroups_z_shift = 32;
+         cfg.thread_group_split = MALI_SPLIT_MIN_EFFICIENT;
+      }
 
-   struct mali_invocation_packed invocation;
-   pan_pack(&invocation, INVOCATION, cfg) {
-      cfg.invocations = vertex_count - 1;
-      cfg.size_y_shift = 0;
-      cfg.size_z_shift = 0;
-      cfg.workgroups_x_shift = 0;
-      cfg.workgroups_y_shift = 0;
-      cfg.workgroups_z_shift = 32;
-      cfg.thread_group_split = MALI_SPLIT_MIN_EFFICIENT;
+      global uint8_t *vertex_job = (global uint8_t *)jobs[0];
+      global uint8_t *tiler_job = (global uint8_t *)jobs[1];
+
+      *((global struct mali_invocation_packed *)(vertex_job +
+         pan_section_offset(COMPUTE_JOB, INVOCATION))) = invocation;
+      *((global struct mali_invocation_packed *)(tiler_job +
+         pan_section_offset(TILER_JOB, INVOCATION))) = invocation;
+
+      global struct mali_primitive_packed *primitive =
+         (global struct mali_primitive_packed *)(tiler_job +
+            pan_section_offset(TILER_JOB, PRIMITIVE));
+
+      pan_unpack(primitive, PRIMITIVE, unpacked);
+      pan_pack(primitive, PRIMITIVE, cfg) {
+         memcpy(&cfg, &unpacked, sizeof(cfg));
+         cfg.index_count = index_count;
+      }
    }
 
-   global uint8_t *vertex_job = (global uint8_t *)jobs[0];
-   global uint8_t *tiler_job = (global uint8_t *)jobs[1];
+   /* jobs[2]: the evaluation-as-compute guard limit */
+   if (jobs[2]) {
+      global struct poly_vertex_params *vp =
+         (global struct poly_vertex_params *)jobs[2];
 
-   *((global struct mali_invocation_packed *)(vertex_job +
-      pan_section_offset(COMPUTE_JOB, INVOCATION))) = invocation;
-   *((global struct mali_invocation_packed *)(tiler_job +
-      pan_section_offset(TILER_JOB, INVOCATION))) = invocation;
+      vp->grid[0] = indices;
+   }
 
-   global struct mali_primitive_packed *primitive =
-      (global struct mali_primitive_packed *)(tiler_job +
-         pan_section_offset(TILER_JOB, PRIMITIVE));
+   /* jobs[3..4]: the geometry shader draw, one instance */
+   if (jobs[3]) {
+      uint verts_per_prim = p->points_mode ? 1 : (p->isolines ? 2 : 3);
+      uint prims = indices / verts_per_prim;
+      global struct poly_geometry_params *gp =
+         (global struct poly_geometry_params *)jobs[3];
 
-   pan_unpack(primitive, PRIMITIVE, unpacked);
-   pan_pack(primitive, PRIMITIVE, cfg) {
-      memcpy(&cfg, &unpacked, sizeof(cfg));
-      cfg.index_count = index_count;
+      gp->input_primitives = prims;
+      gp->primitives_log2 = tess_ceil_log2(prims);
+      gp->grid[0] = prims;
+      gp->draw.instance_count = prims;
+
+      if (jobs[4]) {
+         /* One instance per primitive, jobs[5] vertices per primitive: the
+          * invocation packing of jm_launch_vertex_only for instance_count
+          * > 1 (all sizes and num_x are 1).
+          */
+         uint vpi = (uint)jobs[5];
+         uint shift = tess_ceil_log2(vpi);
+         struct mali_invocation_packed invocation;
+
+         pan_pack(&invocation, INVOCATION, cfg) {
+            cfg.invocations =
+               (vpi - 1) | ((max(prims, 1u) - 1) << shift);
+            cfg.size_y_shift = 0;
+            cfg.size_z_shift = 0;
+            cfg.workgroups_x_shift = 0;
+            cfg.workgroups_y_shift = 0;
+            cfg.workgroups_z_shift = prims <= 1 ? 32 : shift;
+            cfg.thread_group_split = MALI_SPLIT_MIN_EFFICIENT;
+         }
+
+         global uint8_t *rast_job = (global uint8_t *)jobs[4];
+
+         *((global struct mali_invocation_packed *)(rast_job +
+            pan_section_offset(COMPUTE_JOB, INVOCATION))) = invocation;
+      }
    }
 }
 #endif
