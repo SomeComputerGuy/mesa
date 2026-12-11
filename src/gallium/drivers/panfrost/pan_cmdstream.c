@@ -4271,6 +4271,21 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
                     panfrost_poly_skip_rasterization(batch) &&
                     worst_B <= PAN_TESS_BATCH_BUDGET_B;
 
+   /* The worst-case buffers live in this batch: switch if they do not fit,
+    * and recheck the gate on the new batch (its scissor state is fresh).
+    */
+   if (gpu_sized &&
+       batch->tess_worst_B + worst_B > PAN_TESS_BATCH_BUDGET_B) {
+      batch = panfrost_poly_next_batch(ctx, info, "Tessellation memory");
+      if (!batch)
+         return;
+
+      gpu_sized = gsprogs && gsprogs->main_noop && !gsprogs->count &&
+                  gsprogs->info.shape == POLY_GS_SHAPE_STATIC_PER_PRIM &&
+                  panfrost_poly_skip_rasterization(batch) &&
+                  worst_B <= PAN_TESS_BATCH_BUDGET_B;
+   }
+
    exact = exact && !gpu_sized;
 
    int saved_vs = panfrost_poly_save_vs(ctx);
