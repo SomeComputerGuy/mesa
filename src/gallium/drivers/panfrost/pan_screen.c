@@ -1010,6 +1010,7 @@ panfrost_destroy_screen(struct pipe_screen *pscreen)
       dev->ro->destroy(dev->ro);
    panfrost_close_device(dev);
 
+   panfrost_bin_cache_fini(screen);
    disk_cache_destroy(screen->disk_cache);
    ralloc_free(pscreen);
 }

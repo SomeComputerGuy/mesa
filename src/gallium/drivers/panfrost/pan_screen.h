@@ -15,6 +15,8 @@
 #include "util/disk_cache.h"
 #include "util/log.h"
 #include "util/set.h"
+#include "util/list.h"
+#include "util/simple_mtx.h"
 #include "util/u_blitter.h"
 #include "util/u_dynarray.h"
 
@@ -140,6 +142,16 @@ struct panfrost_screen {
    char renderer_string[100];
    struct panfrost_vtable vtbl;
    struct disk_cache *disk_cache;
+
+   /* In-memory cache of shader binaries, keyed like the disk cache:
+    * relinking the same shader (the dEQP tessellation cases link a new
+    * program per iteration) otherwise pays the disk cache decompress and
+    * validate per variant. LRU, capped (see pan_disk_cache.c).
+    */
+   struct hash_table *bin_cache;
+   struct list_head bin_cache_lru;
+   simple_mtx_t bin_cache_lock;
+   unsigned bin_cache_count;
 
    float heap_memory_percent;
 

@@ -713,6 +713,19 @@ bool panfrost_disk_cache_retrieve(
 
 void panfrost_disk_cache_init(struct panfrost_screen *screen);
 
+void panfrost_bin_cache_init(struct panfrost_screen *screen);
+void panfrost_bin_cache_fini(struct panfrost_screen *screen);
+
+bool panfrost_bin_cache_get(struct panfrost_screen *screen,
+                            const struct panfrost_uncompiled_shader *uncompiled,
+                            const struct panfrost_shader_key *key,
+                            struct panfrost_shader_binary *binary);
+
+void panfrost_bin_cache_put(struct panfrost_screen *screen,
+                            const struct panfrost_uncompiled_shader *uncompiled,
+                            const struct panfrost_shader_key *key,
+                            const struct panfrost_shader_binary *binary);
+
 bool panfrost_nir_remove_fragcolor_stores(nir_shader *s, unsigned nr_cbufs);
 
 bool panfrost_nir_lower_sysvals(nir_shader *s, unsigned arch,
