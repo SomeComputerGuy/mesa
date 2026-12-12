@@ -201,6 +201,9 @@ struct panfrost_batch {
    /* GPU addresses of the vertex and tiler jobs of the last non-IDVS draw */
    uint64_t last_vertex_job, last_tiler_job;
 
+   /* GPU address of the last libpoly compute job */
+   uint64_t last_compute_job;
+
    /* Worst-case size of the tessellation buffers allocated in the batch */
    size_t tess_worst_B;
 

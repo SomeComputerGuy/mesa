@@ -67,8 +67,9 @@ tess_ceil_log2(uint v)
 /* Write the totals into the jobs that follow the tessellator: the
  * rasterization draw counts (jobs[0..1], no geometry shader) and, for a
  * worst-case sized following geometry shader, the evaluation guard limit
- * (jobs[2]), the geometry counts (jobs[3]) and the vertex-only
- * rasterization invocation (jobs[4], jobs[5] vertices per primitive).
+ * (jobs[2]), the geometry counts (jobs[3]), the vertex-only
+ * rasterization invocation (jobs[4], jobs[5] vertices per primitive) and
+ * the evaluation compute job invocation (jobs[6]).
  * Zero entries are skipped. Shared by the prefix sum kernel below (which
  * sums the per-patch COUNT results) and the parallel tessellator (which
  * knows its single patch's totals from its metadata).
@@ -125,6 +126,34 @@ tess_patch_jobs(constant uint64_t *jobs, uint indices, uint points,
          (global struct poly_vertex_params *)jobs[2];
 
       vp->grid[0] = indices;
+   }
+
+   /* jobs[6]: the evaluation-as-compute job. Its launch grid is the
+    * worst-case index count; patch its invocation to the actual count
+    * (workgroups of 16, as launched in panfrost_draw_with_gs: the
+    * packing of pan_pack_work_groups_compute for grid (num_x, 1, 1)
+    * and block (16, 1, 1)). The guard limit above still drops the
+    * threads of the last partial workgroup.
+    */
+   if (jobs[6]) {
+      uint num_x = max((indices + 15u) >> 4, 1u);
+      uint wg_y_shift = 4u + tess_ceil_log2(num_x);
+
+      struct mali_invocation_packed invocation;
+      pan_pack(&invocation, INVOCATION, cfg) {
+         cfg.invocations = 15u | ((num_x - 1u) << 4);
+         cfg.size_y_shift = 4;
+         cfg.size_z_shift = 4;
+         cfg.workgroups_x_shift = 4;
+         cfg.workgroups_y_shift = wg_y_shift;
+         cfg.workgroups_z_shift = wg_y_shift;
+         cfg.thread_group_split = 4;
+      }
+
+      global uint8_t *tes_job = (global uint8_t *)jobs[6];
+
+      *((global struct mali_invocation_packed *)(tes_job +
+         pan_section_offset(COMPUTE_JOB, INVOCATION))) = invocation;
    }
 
    /* jobs[3..4]: the geometry shader draw, one instance */

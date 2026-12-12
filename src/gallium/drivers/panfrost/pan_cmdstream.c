@@ -3668,7 +3668,8 @@ struct panfrost_gs_tess_input {
     * actual counts by the tessellation prefix sum: jobs[2] is filled with
     * the evaluation vertex parameters, jobs[3] with the geometry
     * parameters and jobs[4] with the rasterization vertex job here, before
-    * the batch can be submitted.
+    * the batch can be submitted. jobs[6] is the evaluation compute job
+    * itself, whose invocation the patcher shrinks to the actual count.
     */
    bool gpu_sized;
    uint64_t *jobs;
@@ -3987,6 +3988,9 @@ panfrost_draw_with_gs(struct panfrost_batch *batch,
       panfrost_launch_poly_compute(batch, MESA_SHADER_TESS_EVAL,
                                    panfrost_get_variant(ctx, tes_cs, &key),
                                    16, DIV_ROUND_UP(in_count, 16), 1);
+
+      if (tess->gpu_sized)
+         tess->jobs[6] = batch->last_compute_job;
    } else {
       panfrost_poly_run_vs(batch, info, drawid_offset, draw, &vp);
    }
@@ -4422,11 +4426,11 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
                                 info->instance_count);
 
    /* 3. The tessellator */
-   struct pan_ptr jobs = pan_pool_alloc_aligned(&batch->pool.base, 48, 8);
+   struct pan_ptr jobs = pan_pool_alloc_aligned(&batch->pool.base, 56, 8);
    struct panlib_precomp_grid tess_grid = panlib_1d(nr_patches);
 
    /* Zero job addresses: entries the draw below does not fill patch nothing */
-   memset(jobs.cpu, 0, 48);
+   memset(jobs.cpu, 0, 56);
 
    /* One patch: the parallel tessellator generates the patch with one
     * thread per domain point and triangle instead of the serial loop on

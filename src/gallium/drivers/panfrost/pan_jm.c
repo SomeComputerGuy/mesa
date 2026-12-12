@@ -1102,6 +1102,7 @@ GENX(jm_launch_poly_compute)(struct panfrost_batch *batch,
 
    pan_jc_add_job(&batch->jm.jobs.vtc_jc, MALI_JOB_TYPE_COMPUTE, true, false,
                   0, 0, &t, false);
+   batch->last_compute_job = t.gpu;
 }
 #endif
 
