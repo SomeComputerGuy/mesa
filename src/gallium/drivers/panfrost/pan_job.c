@@ -450,7 +450,26 @@ panfrost_batch_get_scratchpad(struct panfrost_batch *batch,
                                             core_id_range);
 
    if (batch->scratchpad) {
-      assert(panfrost_bo_size(batch->scratchpad) >= size);
+      /* A later job in this batch can need more local memory than the
+       * job that created the scratchpad (e.g. a tessellation kernel
+       * after plain draws). Grow it: jobs already emitted keep their
+       * address (the batch BO list keeps the old BO alive until submit),
+       * later jobs use the new BO.
+       */
+      if (panfrost_bo_size(batch->scratchpad) < size) {
+         struct panfrost_bo *bo =
+            panfrost_batch_create_bo(batch, size, PAN_BO_INVISIBLE,
+                                     MESA_SHADER_VERTEX,
+                                     "Thread local storage");
+
+         if (!bo) {
+            assert(!"failed to grow the batch scratchpad");
+            return batch->scratchpad;
+         }
+
+         batch->scratchpad = bo;
+         panfrost_batch_add_bo(batch, batch->scratchpad);
+      }
    } else {
       batch->scratchpad =
          panfrost_batch_create_bo(batch, size, PAN_BO_INVISIBLE,
