@@ -266,26 +266,31 @@ panfrost_shader_get(struct pipe_screen *pscreen,
 
    struct panfrost_shader_binary res = {0};
 
-   /* Try to retrieve the variant from the disk cache. If that fails,
-    * compile a new variant and store in the disk cache for later reuse.
+   /* Try to retrieve the variant from the in-memory cache first (relinks
+    * of an identical shader are common), then the disk cache. If that
+    * fails, compile a new variant and store it in both caches.
     */
-   if (!panfrost_disk_cache_retrieve(screen->disk_cache, uncompiled,
-                                     &state->key, &res)) {
+   if (!panfrost_bin_cache_get(screen, uncompiled, &state->key, &res)) {
+      if (!panfrost_disk_cache_retrieve(screen->disk_cache, uncompiled,
+                                        &state->key, &res)) {
 
-      /* Only use the varying_layout for FS if the key agrees */
-      bool use_layout = uncompiled->nir->info.stage != MESA_SHADER_FRAGMENT ||
-                        state->key.fs.vs_varying_layout.known != 0;
-      const struct pan_varying_layout *varying_layout =
-         use_layout ? &uncompiled->vs_varying_layout : NULL;
-      const nir_shader *nir =
-         state->key.vs.outputs_to_memory && uncompiled->mem_nir
-            ? uncompiled->mem_nir
-            : uncompiled->nir;
-      panfrost_shader_compile(screen, nir, dbg, varying_layout,
-                              &state->key, req_local_mem, &res);
+         /* Only use the varying_layout for FS if the key agrees */
+         bool use_layout = uncompiled->nir->info.stage != MESA_SHADER_FRAGMENT ||
+                           state->key.fs.vs_varying_layout.known != 0;
+         const struct pan_varying_layout *varying_layout =
+            use_layout ? &uncompiled->vs_varying_layout : NULL;
+         const nir_shader *nir =
+            state->key.vs.outputs_to_memory && uncompiled->mem_nir
+               ? uncompiled->mem_nir
+               : uncompiled->nir;
+         panfrost_shader_compile(screen, nir, dbg, varying_layout,
+                                 &state->key, req_local_mem, &res);
 
-      panfrost_disk_cache_store(screen->disk_cache, uncompiled, &state->key,
-                                &res);
+         panfrost_disk_cache_store(screen->disk_cache, uncompiled, &state->key,
+                                   &res);
+      }
+
+      panfrost_bin_cache_put(screen, uncompiled, &state->key, &res);
    }
 
    state->info = res.info;
