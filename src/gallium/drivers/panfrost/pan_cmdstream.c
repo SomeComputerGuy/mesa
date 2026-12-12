@@ -3843,11 +3843,20 @@ panfrost_draw_with_gs(struct panfrost_batch *batch,
 
    /* A previous GPU-sized draw deferred its counters: apply them before
     * this draw reuses the counters BO or reads the transform feedback
-    * offsets of its targets. The producing batch is done by now (the
-    * application synchronised on the data in between, or submitted it
-    * while setting up this draw), so this wait does not stall.
+    * offsets of its targets. Submit the producing batch first: waiting
+    * on the counters BO alone does not submit it, so without this the
+    * readback can return stale values from the previous draw. When the
+    * application synchronised on the data in between, the batch was
+    * already submitted and the wait does not stall.
     */
-   panfrost_poly_apply_pending_counters(ctx);
+   if (ctx->poly.counters_pending) {
+      panfrost_flush_all_batches(ctx, "Deferred geometry counters");
+      batch = panfrost_poly_next_batch(ctx, info,
+                                       "Deferred geometry counters");
+      if (!batch)
+         return;
+      panfrost_poly_apply_pending_counters(ctx);
+   }
 
    int saved_vs = panfrost_poly_save_vs(ctx);
 
