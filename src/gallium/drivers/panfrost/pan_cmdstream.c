@@ -4201,6 +4201,13 @@ out:
 #define PAN_TESS_MAX_INDICES (6 * 65 * 65)
 #define PAN_TESS_BATCH_BUDGET_B (16u << 20)
 
+/* Workgroups of the parallel single-patch tessellator (64 threads each:
+ * PANLIB_TESS_PARALLEL_THREADS in tess.cl), and the size of the largest
+ * per-patch metadata struct it reads (poly_tess_*_meta in tessellator.h)
+ */
+#define PAN_TESS_PARALLEL_WORKGROUPS 32
+#define PAN_TESS_META_B 512
+
 /* Size of the buffers of one domain point: coordinates, position and one
  * vec4 per output.
  */
@@ -4421,20 +4428,34 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
    /* Zero job addresses: entries the draw below does not fill patch nothing */
    memset(jobs.cpu, 0, 48);
 
-   panlib_tessellate(batch, tess_grid, PANLIB_BARRIER_JM_BARRIER, ctx->poly.tp,
-                     mode, POLY_TESS_MODE_COUNT);
-
-   /* One patch in the exact path: the inclusive prefix sum is the identity
-    * and no job is patched (jobs[] is zero), so skip the launch.
+   /* One patch: the parallel tessellator generates the patch with one
+    * thread per domain point and triangle instead of the serial loop on
+    * a single thread. When no CPU readback of the counts is needed it
+    * also replaces the COUNT and prefix sum jobs: its metadata kernel
+    * computes the totals once and thread 0 of the generation kernel
+    * patches the following jobs from them. The exact path still counts
+    * first for the CPU readback. Multi-patch draws keep the serial
+    * kernel, already one thread per patch.
     */
-   if (!exact || nr_patches > 1) {
-      panlib_tess_prefix_sum_patch(batch, panlib_1d(1),
-                                   PANLIB_BARRIER_JM_BARRIER |
-                                      PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
-                                   ctx->poly.tp, jobs.gpu);
-      batch->compute_count += 2;
-   } else {
-      batch->compute_count += 1;
+   bool parallel_tess = nr_patches == 1;
+
+   if (!parallel_tess || exact) {
+      panlib_tessellate(batch, tess_grid, PANLIB_BARRIER_JM_BARRIER,
+                        ctx->poly.tp, mode, POLY_TESS_MODE_COUNT);
+
+      /* One patch in the exact path: the inclusive prefix sum is the
+       * identity and no job is patched (jobs[] is zero), so skip the
+       * launch.
+       */
+      if (!exact || nr_patches > 1) {
+         panlib_tess_prefix_sum_patch(batch, panlib_1d(1),
+                                      PANLIB_BARRIER_JM_BARRIER |
+                                         PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+                                      ctx->poly.tp, jobs.gpu);
+         batch->compute_count += 2;
+      } else {
+         batch->compute_count += 1;
+      }
    }
 
    if (exact) {
@@ -4495,9 +4516,23 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
          pan_pool_upload_aligned(&batch->pool.base, &tp, sizeof(tp), 64);
    }
 
-   panlib_tessellate(batch, tess_grid, PANLIB_BARRIER_JM_BARRIER, ctx->poly.tp,
-                     mode, POLY_TESS_MODE_WITH_COUNTS);
-   batch->compute_count++;
+   if (parallel_tess) {
+      uint64_t tess_meta = pan_pool_alloc_aligned(&batch->invisible_pool.base,
+                                                  PAN_TESS_META_B, 64).gpu;
+
+      panlib_tess_meta(batch, panlib_1d(1), PANLIB_BARRIER_JM_BARRIER,
+                       ctx->poly.tp, mode, tess_meta);
+      panlib_tessellate_parallel(batch, panlib_1d(PAN_TESS_PARALLEL_WORKGROUPS),
+                                 PANLIB_BARRIER_JM_BARRIER |
+                                    PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+                                 ctx->poly.tp, mode, tess_meta,
+                                 exact ? 0 : jobs.gpu);
+      batch->compute_count += 2;
+   } else {
+      panlib_tessellate(batch, tess_grid, PANLIB_BARRIER_JM_BARRIER,
+                        ctx->poly.tp, mode, POLY_TESS_MODE_WITH_COUNTS);
+      batch->compute_count++;
+   }
 
    if (gs) {
       /* The evaluation shader runs as a compute job per index, the geometry
