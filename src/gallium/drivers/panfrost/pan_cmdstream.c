@@ -3841,22 +3841,15 @@ panfrost_draw_with_gs(struct panfrost_batch *batch,
    if (skip_rast && !xfb && !queries)
       return;
 
-   /* A previous GPU-sized draw deferred its counters: apply them before
-    * this draw reuses the counters BO or reads the transform feedback
-    * offsets of its targets. Submit the producing batch first: waiting
-    * on the counters BO alone does not submit it, so without this the
-    * readback can return stale values from the previous draw. When the
-    * application synchronised on the data in between, the batch was
-    * already submitted and the wait does not stall.
+   /* A previous GPU-sized draw may have deferred its counters: apply
+    * them before this draw reuses the counters BO or reads the transform
+    * feedback offsets of its targets. The producing batch was already
+    * submitted and the counters applied at draw entry
+    * (panfrost_single_draw_direct); never flush here: on the tessellation
+    * path the COUNT and prefix sum jobs of this draw are already queued
+    * ahead of the job pointers this draw is about to write.
     */
-   if (ctx->poly.counters_pending) {
-      panfrost_flush_all_batches(ctx, "Deferred geometry counters");
-      batch = panfrost_poly_next_batch(ctx, info,
-                                       "Deferred geometry counters");
-      if (!batch)
-         return;
-      panfrost_poly_apply_pending_counters(ctx);
-   }
+   panfrost_poly_apply_pending_counters(ctx);
 
    int saved_vs = panfrost_poly_save_vs(ctx);
 
@@ -4596,7 +4589,24 @@ panfrost_single_draw_direct(struct panfrost_batch *batch,
 
    struct panfrost_context *ctx = batch->ctx;
 
+
 #if PAN_ARCH >= 6 && PAN_ARCH <= 7
+
+   /* A previous GPU-sized tessellation draw deferred its transform
+    * feedback counters: apply them before this draw reuses the counters
+    * BO or reads the targets' offsets. Flushing here is safe (no job of
+    * this draw is queued yet, so no tessellation prefix patch can be
+    * submitted before its job pointers are written); the wait does not
+    * stall when the application synchronised on the data in between.
+    */
+   if (ctx->poly.counters_pending) {
+      panfrost_flush_all_batches(ctx, "Deferred geometry counters");
+      batch = panfrost_poly_next_batch(ctx, info,
+                                       "Deferred geometry counters");
+      if (!batch)
+         return;
+      panfrost_poly_apply_pending_counters(ctx);
+   }
    if (ctx->uncompiled[MESA_SHADER_TESS_EVAL]) {
       panfrost_draw_with_tess(batch, info, drawid_offset, draw);
       return;
