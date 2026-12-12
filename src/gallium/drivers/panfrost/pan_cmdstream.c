@@ -3656,14 +3656,6 @@ panfrost_poly_next_batch(struct panfrost_context *ctx,
 /* Counters of a geometry shader draw the CPU reads back: transform feedback
  * offsets and primitive counts (queries).
  */
-struct panfrost_poly_counters {
-   uint32_t prims_generated[POLY_MAX_VERTEX_STREAMS];
-   uint32_t xfb_prims[POLY_MAX_VERTEX_STREAMS];
-   uint32_t xfb_overflow[POLY_MAX_VERTEX_STREAMS];
-   uint32_t xfb_any_overflow;
-   uint32_t xfb_offs[POLY_MAX_SO_BUFFERS];
-};
-
 /* Output of the tessellator feeding a geometry shader */
 struct panfrost_gs_tess_input {
    /* Points, lines or triangles */
@@ -3848,6 +3840,14 @@ panfrost_draw_with_gs(struct panfrost_batch *batch,
    /* Geometry shaders have no other side effects in GLES */
    if (skip_rast && !xfb && !queries)
       return;
+
+   /* A previous GPU-sized draw deferred its counters: apply them before
+    * this draw reuses the counters BO or reads the transform feedback
+    * offsets of its targets. The producing batch is done by now (the
+    * application synchronised on the data in between, or submitted it
+    * while setting up this draw), so this wait does not stall.
+    */
+   panfrost_poly_apply_pending_counters(ctx);
 
    int saved_vs = panfrost_poly_save_vs(ctx);
 
@@ -4146,7 +4146,23 @@ out:
        */
       if (!gsi->count_words && !(tess && tess->gpu_sized))
          panfrost_poly_apply_counters(ctx, gs, counters->ptr.cpu, xfb, queries);
-      else
+      else if (tess && tess->gpu_sized && xfb && !queries) {
+         /* Defer the readback: no query consumes the counts, the transform
+          * feedback offsets are applied at the next geometry draw (which
+          * waits on this BO first, by which time the producing batch is
+          * done). Snapshot the targets and strides used by this draw.
+          */
+         panfrost_poly_apply_pending_counters(ctx);
+
+         ctx->poly.counters_pending = true;
+         ctx->poly.counters_num_targets =
+            MIN2(ctx->streamout.num_targets, POLY_MAX_SO_BUFFERS);
+         for (unsigned i = 0; i < ctx->poly.counters_num_targets; ++i) {
+            ctx->poly.counters_xfb_stride[i] = gs->xfb_stride[i];
+            pipe_so_target_reference(&ctx->poly.counters_targets[i],
+                                     ctx->streamout.targets[i]);
+         }
+      } else
          panfrost_poly_read_counters(ctx, info, gs, counters, xfb, queries);
 
       /* The batch that consumed a tessellation counts BO is done now */
