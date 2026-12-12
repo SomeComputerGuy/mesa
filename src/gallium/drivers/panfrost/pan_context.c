@@ -56,6 +56,49 @@ panfrost_writes_point_size(struct panfrost_context *ctx)
 
 /* The entire frame is in memory -- send it off to the kernel! */
 
+/* Drop the deferred counters without applying them (context destruction) */
+void
+panfrost_poly_drop_pending_counters(struct panfrost_context *ctx)
+{
+   for (unsigned i = 0; i < POLY_MAX_SO_BUFFERS; ++i)
+      pipe_so_target_reference(&ctx->poly.counters_targets[i], NULL);
+
+   ctx->poly.counters_pending = false;
+   ctx->poly.counters_num_targets = 0;
+}
+
+/* Apply deferred counters from a GPU-sized tessellation draw: wait for the
+ * counters BO (the producing batch was submitted by whoever flushed since,
+ * at the latest) and write the transform feedback offsets to the targets
+ * the draw used. Primitive query counts are not deferred: deferred draws
+ * had no active query, so there is nothing to accumulate.
+ */
+void
+panfrost_poly_apply_pending_counters(struct panfrost_context *ctx)
+{
+   if (!ctx->poly.counters_pending)
+      return;
+
+   struct panfrost_bo *bo = ctx->poly.counters_bo;
+
+   if (bo && panfrost_bo_wait(bo, INT64_MAX, true)) {
+      const struct panfrost_poly_counters *c = bo->ptr.cpu;
+
+      for (unsigned i = 0; i < ctx->poly.counters_num_targets; ++i) {
+         struct pipe_stream_output_target *target =
+            ctx->poly.counters_targets[i];
+         uint32_t stride = ctx->poly.counters_xfb_stride[i];
+
+         if (target && stride)
+            pan_so_target(target)->offset = c->xfb_offs[i] / stride;
+      }
+   } else {
+      mesa_loge("waiting for deferred geometry shader counters failed");
+   }
+
+   panfrost_poly_drop_pending_counters(ctx);
+}
+
 void
 panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
                unsigned flags)
@@ -67,6 +110,11 @@ panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
 
    /* Submit all pending jobs */
    panfrost_flush_all_batches(ctx, "Gallium flush");
+
+   /* Deferred geometry counters can be applied now that the producing
+    * batch is submitted.
+    */
+   panfrost_poly_apply_pending_counters(ctx);
 
    if (fence) {
       struct pipe_fence_handle *f = panfrost_fence_create(ctx);
@@ -667,6 +715,7 @@ panfrost_destroy(struct pipe_context *pipe)
 
    panfrost_passthrough_gs_cache_destroy(panfrost);
    panfrost_lowered_progs_cache_destroy(panfrost);
+   panfrost_poly_drop_pending_counters(panfrost);
    panfrost_bo_unreference(panfrost->poly.counters_bo);
    panfrost_bo_unreference(panfrost->poly.tess_counts_bo);
    pan_screen(pipe->screen)->vtbl.context_cleanup(panfrost);

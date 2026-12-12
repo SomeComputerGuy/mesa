@@ -123,6 +123,18 @@ struct panfrost_streamout {
 
 struct panfrost_bo;
 
+/* Counters of a geometry shader draw, written by the pre-GS kernel (or
+ * filled on the CPU for statically counted draws) and read back by the
+ * CPU: primitive counts and transform feedback offsets.
+ */
+struct panfrost_poly_counters {
+   uint32_t prims_generated[POLY_MAX_VERTEX_STREAMS];
+   uint32_t xfb_prims[POLY_MAX_VERTEX_STREAMS];
+   uint32_t xfb_overflow[POLY_MAX_VERTEX_STREAMS];
+   uint32_t xfb_any_overflow;
+   uint32_t xfb_offs[POLY_MAX_SO_BUFFERS];
+};
+
 struct panfrost_context {
    /* Gallium context */
    struct pipe_context base;
@@ -333,12 +345,25 @@ struct panfrost_context {
       /* Counter and tessellation-count BOs the CPU reads back per draw,
        * reused across draws instead of allocate/free per draw. The counts
        * BO is only reused once the draw that consumed it was waited on
-       * (idle); the counters BO is waited on every draw that uses it.
+       * (idle); the counters BO is waited on per draw, or deferred (see
+       * counters_pending below).
        */
       struct panfrost_bo *counters_bo;
       struct panfrost_bo *tess_counts_bo;
       size_t tess_counts_bo_size;
       bool tess_counts_idle;
+
+      /* Deferred counters of a GPU-sized tessellation draw with transform
+       * feedback and no active primitive query: the pre-GS kernel computed
+       * them on the GPU, but instead of draining the batch to read them
+       * back per draw, the CPU applies the transform feedback offsets at
+       * the next geometry draw (or flush). The targets are referenced
+       * until applied.
+       */
+      bool counters_pending;
+      unsigned counters_num_targets;
+      uint32_t counters_xfb_stride[POLY_MAX_SO_BUFFERS];
+      struct pipe_stream_output_target *counters_targets[POLY_MAX_SO_BUFFERS];
    } poly;
 };
 
@@ -766,6 +791,8 @@ struct pan_ptr panfrost_vertex_tiler_job(struct panfrost_context *ctx,
 
 void panfrost_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
                     unsigned flags);
+void panfrost_poly_apply_pending_counters(struct panfrost_context *ctx);
+void panfrost_poly_drop_pending_counters(struct panfrost_context *ctx);
 
 bool panfrost_render_condition_check(struct panfrost_context *ctx);
 
