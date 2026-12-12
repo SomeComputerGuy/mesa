@@ -4180,7 +4180,11 @@ out:
  *    2. the control shader as a compute job, one workgroup per patch;
  *    3. the tessellator (libpan kernels): count the indices and domain points
  *       of each patch, prefix sum them and write the vertex and index counts
- *       into the jobs of the rasterization draw, then tessellate;
+ *       into the jobs of the rasterization draw, then tessellate. A
+ *       single-patch draw instead runs the parallel tessellator: one thread
+ *       per domain point and triangle, patching the following jobs from its
+ *       metadata (no COUNT or prefix sum jobs unless the exact path needs
+ *       the totals on the CPU);
  *    4. the rasterization draw: a vertex job running the evaluation shader
  *       once per domain point, and a tiler job drawing the tessellator's
  *       index buffer.
@@ -4198,6 +4202,11 @@ out:
 #define PAN_TESS_MAX_POINTS  (65 * 65)
 #define PAN_TESS_MAX_INDICES (6 * 65 * 65)
 #define PAN_TESS_BATCH_BUDGET_B (16u << 20)
+
+/* Workgroups of the parallel single-patch tessellator (64 threads each,
+ * PANLIB_TESS_PARALLEL_THREADS in tess.cl)
+ */
+#define PAN_TESS_PARALLEL_WORKGROUPS 32
 
 /* Size of the buffers of one domain point: coordinates, position and one
  * vec4 per output.
@@ -4419,20 +4428,33 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
    /* Zero job addresses: entries the draw below does not fill patch nothing */
    memset(jobs.cpu, 0, 48);
 
-   panlib_tessellate(batch, tess_grid, PANLIB_BARRIER_JM_BARRIER, ctx->poly.tp,
-                     mode, POLY_TESS_MODE_COUNT);
-
-   /* One patch in the exact path: the inclusive prefix sum is the identity
-    * and no job is patched (jobs[] is zero), so skip the launch.
+   /* One patch: the parallel tessellator (panlib_tessellate_parallel,
+    * one thread per domain point and triangle) replaces the serial
+    * generation loop, which runs on a single thread per patch. When the
+    * counts do not need a CPU readback it also replaces the COUNT and
+    * prefix sum jobs: it knows the totals from its metadata and patches
+    * the following jobs itself. The exact path still counts first (the
+    * CPU sizes the second half of the draw from the totals).
     */
-   if (!exact || nr_patches > 1) {
-      panlib_tess_prefix_sum_patch(batch, panlib_1d(1),
-                                   PANLIB_BARRIER_JM_BARRIER |
-                                      PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
-                                   ctx->poly.tp, jobs.gpu);
-      batch->compute_count += 2;
-   } else {
-      batch->compute_count += 1;
+   bool parallel_tess = nr_patches == 1;
+
+   if (!parallel_tess || exact) {
+      panlib_tessellate(batch, tess_grid, PANLIB_BARRIER_JM_BARRIER,
+                        ctx->poly.tp, mode, POLY_TESS_MODE_COUNT);
+
+      /* One patch in the exact path: the inclusive prefix sum is the
+       * identity and no job is patched (jobs[] is zero), so skip the
+       * launch.
+       */
+      if (!exact || nr_patches > 1) {
+         panlib_tess_prefix_sum_patch(batch, panlib_1d(1),
+                                      PANLIB_BARRIER_JM_BARRIER |
+                                         PANLIB_BARRIER_JM_SUPPRESS_PREFETCH,
+                                      ctx->poly.tp, jobs.gpu);
+         batch->compute_count += 2;
+      } else {
+         batch->compute_count += 1;
+      }
    }
 
    if (exact) {
@@ -4493,8 +4515,14 @@ panfrost_draw_with_tess(struct panfrost_batch *batch,
          pan_pool_upload_aligned(&batch->pool.base, &tp, sizeof(tp), 64);
    }
 
-   panlib_tessellate(batch, tess_grid, PANLIB_BARRIER_JM_BARRIER, ctx->poly.tp,
-                     mode, POLY_TESS_MODE_WITH_COUNTS);
+   if (parallel_tess) {
+      panlib_tessellate_parallel(batch, panlib_1d(PAN_TESS_PARALLEL_WORKGROUPS),
+                                 PANLIB_BARRIER_JM_BARRIER, ctx->poly.tp, mode,
+                                 jobs.gpu);
+   } else {
+      panlib_tessellate(batch, tess_grid, PANLIB_BARRIER_JM_BARRIER,
+                        ctx->poly.tp, mode, POLY_TESS_MODE_WITH_COUNTS);
+   }
    batch->compute_count++;
 
    if (gs) {

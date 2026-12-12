@@ -1651,3 +1651,1031 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
       }
    }
 }
+
+/*
+ * Parallel single-patch tessellation.
+ *
+ * The serial processes above run on one thread per patch: every domain
+ * point and triangle is generated in order by a single invocation. For
+ * one-patch draws (the dEQP vertex_ordering case: 2052 draws of one patch)
+ * that serial loop dominates the GPU time. The functions below compute,
+ * per ordinal, exactly the domain point and triangle the serial process
+ * writes at that position, so a workgroup can generate the patch with one
+ * thread per ordinal and byte-identical output (vertex order included).
+ *
+ * meta_compute() duplicates the serial prologues (factor clamp, context
+ * and count computation); point_at/triangle_at invert the generation
+ * loops. Triangle indices returned have the segment patch context
+ * applied but not the index bias.
+ */
+struct poly_tess_tri3 {
+   int i[3];
+};
+
+static inline void
+poly_tess_stitch_regular_at(bool trapezoid, DIAGONALS diagonals, int n_in,
+                            int in_base, int out_base, int t,
+                            struct poly_tess_tri3 *tri)
+{
+   int in_p = in_base, out_p = out_base;
+
+   if (trapezoid) {
+      if (t == 0) {
+         tri->i[0] = out_p;
+         tri->i[1] = out_p + 1;
+         tri->i[2] = in_p;
+         return;
+      }
+      t--;
+      out_p++;
+   }
+
+   int pairs = 0;
+   bool done = false;
+
+   switch (diagonals) {
+   case DIAGONALS_INSIDE_TO_OUTSIDE:
+      pairs = n_in > 1 ? n_in - 1 : 0;
+      if (t < 2 * pairs) {
+         int p = t / 2;
+         if (t & 1) {
+            tri->i[0] = in_p + p;
+            tri->i[1] = out_p + p + 1;
+            tri->i[2] = in_p + p + 1;
+         } else {
+            tri->i[0] = in_p + p;
+            tri->i[1] = out_p + p;
+            tri->i[2] = out_p + p + 1;
+         }
+         done = true;
+      }
+      in_p += pairs;
+      out_p += pairs;
+      break;
+
+   case DIAGONALS_MIRRORED: {
+      int first = n_in / 2;
+      if (t < 2 * first) {
+         int p = t / 2;
+         if (t & 1) {
+            tri->i[0] = out_p + p;
+            tri->i[1] = out_p + p + 1;
+            tri->i[2] = in_p + p + 1;
+         } else {
+            tri->i[0] = out_p + p;
+            tri->i[1] = in_p + p + 1;
+            tri->i[2] = in_p + p;
+         }
+         done = true;
+         break;
+      }
+      t -= 2 * first;
+      int second = (n_in - 1) - first;
+      if (second < 0)
+         second = 0;
+      if (t < 2 * second) {
+         int p = first + t / 2;
+         if (t & 1) {
+            tri->i[0] = in_p + p;
+            tri->i[1] = out_p + p + 1;
+            tri->i[2] = in_p + p + 1;
+         } else {
+            tri->i[0] = in_p + p;
+            tri->i[1] = out_p + p;
+            tri->i[2] = out_p + p + 1;
+         }
+         done = true;
+         break;
+      }
+      pairs = first + second;
+      in_p += pairs;
+      out_p += pairs;
+      break;
+   }
+
+   case DIAGONALS_INSIDE_TO_OUTSIDE_EXCEPT_MIDDLE: {
+      int k1 = n_in / 2 - 1;
+      if (k1 < 0)
+         k1 = 0;
+      if (t < 2 * k1) {
+         int p = t / 2;
+         if (t & 1) {
+            tri->i[0] = in_p + p;
+            tri->i[1] = out_p + p + 1;
+            tri->i[2] = in_p + p + 1;
+         } else {
+            tri->i[0] = out_p + p;
+            tri->i[1] = out_p + p + 1;
+            tri->i[2] = in_p + p;
+         }
+         done = true;
+         break;
+      }
+      t -= 2 * k1;
+      in_p += k1;
+      out_p += k1;
+      /* The middle pair is always emitted by the serial code */
+      if (t == 0) {
+         tri->i[0] = out_p;
+         tri->i[1] = in_p + 1;
+         tri->i[2] = in_p;
+         done = true;
+         break;
+      }
+      if (t == 1) {
+         tri->i[0] = out_p;
+         tri->i[1] = out_p + 1;
+         tri->i[2] = in_p + 1;
+         done = true;
+         break;
+      }
+      t -= 2;
+      in_p++;
+      out_p++;
+      int k2 = n_in - (k1 + 2);
+      if (k2 < 0)
+         k2 = 0;
+      if (t < 2 * k2) {
+         int p = k1 + 1 + t / 2;
+         if (t & 1) {
+            tri->i[0] = in_p + (t / 2);
+            tri->i[1] = out_p + (t / 2) + 1;
+            tri->i[2] = in_p + (t / 2) + 1;
+         } else {
+            tri->i[0] = out_p + (t / 2);
+            tri->i[1] = out_p + (t / 2) + 1;
+            tri->i[2] = in_p + (t / 2);
+         }
+         (void)p;
+         done = true;
+         break;
+      }
+      pairs = k1 + 1 + k2;
+      in_p += k2;
+      out_p += k2;
+      break;
+   }
+   }
+
+   if (done)
+      return;
+
+   /* Trapezoid closing triangle with the final cursors */
+   tri->i[0] = out_p;
+   tri->i[1] = out_p + 1;
+   tri->i[2] = in_p;
+}
+
+static inline int
+poly_tess_stitch_regular_count(bool trapezoid, DIAGONALS diagonals, int n_in)
+{
+   int count = trapezoid ? 2 : 0;
+
+   switch (diagonals) {
+   case DIAGONALS_INSIDE_TO_OUTSIDE:
+      count += 2 * (n_in > 1 ? n_in - 1 : 0);
+      break;
+   case DIAGONALS_MIRRORED:
+      count += 2 * (n_in > 1 ? n_in - 1 : 0);
+      break;
+   case DIAGONALS_INSIDE_TO_OUTSIDE_EXCEPT_MIDDLE: {
+      int k1 = n_in / 2 - 1;
+      if (k1 < 0)
+         k1 = 0;
+      int k2 = n_in - (k1 + 2);
+      if (k2 < 0)
+         k2 = 0;
+      count += 2 * k1 + 2 + 2 * k2;
+      break;
+   }
+   }
+
+   return count;
+}
+
+static inline void
+poly_tess_stitch_transition_at(int in_base, int in_half, bool in_odd,
+                               int out_base, int out_half, bool out_odd,
+                               int t, struct poly_tess_tri3 *tri)
+{
+   if (in_odd)
+      in_half -= 1;
+   if (out_odd)
+      out_half -= 1;
+
+   int in_p = in_base, out_p = out_base;
+   int i_start = min(loop_start(in_half), loop_start(out_half));
+   int i_end = loop_end(max(in_half, out_half));
+
+   if (out_half > 0) {
+      if (t == 0) {
+         tri->i[0] = out_p;
+         tri->i[1] = out_p + 1;
+         tri->i[2] = in_p;
+         return;
+      }
+      t--;
+      out_p++;
+   }
+
+   /* First half walk */
+   for (int i = i_start; i <= i_end; i++) {
+      int bound = finalPointPositionTable(i);
+      bool ei = bound < in_half;
+      bool eo = bound < out_half;
+
+      if (ei && t == 0) {
+         tri->i[0] = in_p;
+         tri->i[1] = out_p;
+         tri->i[2] = in_p + 1;
+         return;
+      }
+      t -= ei ? 1 : 0;
+      if (ei)
+         in_p++;
+      if (eo && t == 0) {
+         tri->i[0] = out_p;
+         tri->i[1] = out_p + 1;
+         tri->i[2] = in_p;
+         return;
+      }
+      t -= eo ? 1 : 0;
+      if (eo)
+         out_p++;
+   }
+
+   /* Middle */
+   if ((in_odd != out_odd) || in_odd) {
+      if (in_odd == out_odd) {
+         if (t == 0) {
+            tri->i[0] = in_p;
+            tri->i[1] = out_p;
+            tri->i[2] = in_p + 1;
+            return;
+         }
+         if (t == 1) {
+            tri->i[0] = in_p + 1;
+            tri->i[1] = out_p;
+            tri->i[2] = out_p + 1;
+            return;
+         }
+         t -= 2;
+         in_p++;
+         out_p++;
+      } else if (!in_odd) {
+         if (t == 0) {
+            tri->i[0] = in_p;
+            tri->i[1] = out_p;
+            tri->i[2] = out_p + 1;
+            return;
+         }
+         t--;
+         out_p++;
+      } else {
+         if (t == 0) {
+            tri->i[0] = in_p;
+            tri->i[1] = out_p;
+            tri->i[2] = in_p + 1;
+            return;
+         }
+         t--;
+         in_p++;
+      }
+   }
+
+   /* Second half walk, reversed */
+   for (int i = i_end; i >= i_start; i--) {
+      int bound = finalPointPositionTable(i);
+      bool eo = bound < out_half;
+      bool ei = bound < in_half;
+
+      if (eo && t == 0) {
+         tri->i[0] = out_p;
+         tri->i[1] = out_p + 1;
+         tri->i[2] = in_p;
+         return;
+      }
+      t -= eo ? 1 : 0;
+      if (eo)
+         out_p++;
+      if (ei && t == 0) {
+         tri->i[0] = in_p;
+         tri->i[1] = out_p;
+         tri->i[2] = in_p + 1;
+         return;
+      }
+      t -= ei ? 1 : 0;
+      if (ei)
+         in_p++;
+   }
+
+   /* Closing triangle */
+   tri->i[0] = out_p;
+   tri->i[1] = out_p + 1;
+   tri->i[2] = in_p;
+}
+
+static inline int
+poly_tess_stitch_transition_count(int in_half, bool in_odd, int out_half,
+                                  bool out_odd)
+{
+   if (in_odd)
+      in_half -= 1;
+   if (out_odd)
+      out_half -= 1;
+
+   int count = out_half > 0 ? 2 : 0;
+   int i_start = min(loop_start(in_half), loop_start(out_half));
+   int i_end = loop_end(max(in_half, out_half));
+
+   for (int i = i_start; i <= i_end; i++) {
+      int bound = finalPointPositionTable(i);
+      count += (bound < in_half) + (bound < out_half);
+   }
+
+   if ((in_odd != out_odd) || in_odd)
+      count += in_odd == out_odd ? 2 : 1;
+
+   return count;
+}
+
+
+/* ---- Quads ------------------------------------------------------------ */
+
+struct poly_tess_quad_meta {
+   bool culled;
+   bool special_min;
+   bool odd_out[QUAD_EDGES];
+   bool odd_in[QUAD_AXES];
+   struct TESS_FACTOR_CONTEXT out_ctx[QUAD_EDGES];
+   struct TESS_FACTOR_CONTEXT in_ctx[QUAD_AXES];
+   int n_out[QUAD_EDGES];
+   int n_in[QUAD_AXES];
+   int inside_base;
+   int num_points;
+   int num_indices;
+};
+
+static inline void
+poly_tess_quad_meta_compute(constant struct poly_tess_params *p,
+                            uint32_t patch,
+                            private struct poly_tess_quad_meta *m)
+{
+   enum poly_tess_partitioning partitioning = p->partitioning;
+
+   global float *factors = tess_factors(p, patch);
+   float tessFactor_Ueq0 = factors[0];
+   float tessFactor_Veq0 = factors[1];
+   float tessFactor_Ueq1 = factors[2];
+   float tessFactor_Veq1 = factors[3];
+   float insideTessFactor_U = factors[4];
+   float insideTessFactor_V = factors[5];
+
+   *m = (struct poly_tess_quad_meta){0};
+
+   if (!(tessFactor_Ueq0 > 0) || !(tessFactor_Veq0 > 0) ||
+       !(tessFactor_Ueq1 > 0) || !(tessFactor_Veq1 > 0)) {
+      m->culled = true;
+      return;
+   }
+
+   tessFactor_Ueq0 = clamp_factor(tessFactor_Ueq0, partitioning, 0);
+   tessFactor_Veq0 = clamp_factor(tessFactor_Veq0, partitioning, 0);
+   tessFactor_Ueq1 = clamp_factor(tessFactor_Ueq1, partitioning, 0);
+   tessFactor_Veq1 = clamp_factor(tessFactor_Veq1, partitioning, 0);
+
+   float maxf = max(max(max(tessFactor_Ueq0, tessFactor_Veq0),
+                        max(tessFactor_Ueq1, tessFactor_Veq1)),
+                    max(insideTessFactor_U, insideTessFactor_V));
+
+   insideTessFactor_U = clamp_factor(insideTessFactor_U, partitioning, maxf);
+   insideTessFactor_V = clamp_factor(insideTessFactor_V, partitioning, maxf);
+
+   float outside_f[QUAD_EDGES] = {tessFactor_Ueq0, tessFactor_Veq0,
+                                  tessFactor_Ueq1, tessFactor_Veq1};
+   float inside_f[QUAD_AXES] = {insideTessFactor_U, insideTessFactor_V};
+
+   if (partitioning == POLY_TESS_PARTITIONING_INTEGER) {
+      for (int edge = 0; edge < QUAD_EDGES; edge++)
+         m->odd_out[edge] = isOdd(outside_f[edge]);
+      for (int axis = 0; axis < QUAD_AXES; axis++)
+         m->odd_in[axis] = isOdd(inside_f[axis]) && (1.0f != inside_f[axis]);
+   } else {
+      bool odd = (partitioning == POLY_TESS_PARTITIONING_FRACTIONAL_ODD);
+      for (int edge = 0; edge < QUAD_EDGES; edge++)
+         m->odd_out[edge] = odd;
+      m->odd_in[U] = m->odd_in[V] = odd;
+   }
+
+   FXP outside_fxp[QUAD_EDGES], inside_fxp[QUAD_AXES];
+   for (int edge = 0; edge < QUAD_EDGES; edge++)
+      outside_fxp[edge] = floatToFixed(outside_f[edge]);
+   for (int axis = 0; axis < QUAD_AXES; axis++)
+      inside_fxp[axis] = floatToFixed(inside_f[axis]);
+
+   if (partitioning != POLY_TESS_PARTITIONING_FRACTIONAL_EVEN) {
+      if ((FXP_ONE == inside_fxp[U]) && (FXP_ONE == inside_fxp[V]) &&
+          (FXP_ONE == outside_fxp[Ueq0]) && (FXP_ONE == outside_fxp[Veq0]) &&
+          (FXP_ONE == outside_fxp[Ueq1]) && (FXP_ONE == outside_fxp[Veq1])) {
+         m->special_min = true;
+         return;
+      }
+   }
+
+   for (int edge = 0; edge < QUAD_EDGES; edge++)
+      ComputeTessFactorCtx(m->odd_out[edge], outside_fxp[edge],
+                           &m->out_ctx[edge]);
+   for (int axis = 0; axis < QUAD_AXES; axis++)
+      ComputeTessFactorCtx(m->odd_in[axis], inside_fxp[axis],
+                           &m->in_ctx[axis]);
+
+   int num_points = 0;
+   for (int edge = 0; edge < QUAD_EDGES; edge++) {
+      m->n_out[edge] =
+         NumPointsForTessFactor(m->odd_out[edge], outside_fxp[edge]);
+      num_points += m->n_out[edge];
+   }
+   num_points -= 4;
+   m->inside_base = num_points;
+
+   for (int axis = 0; axis < QUAD_AXES; axis++) {
+      m->n_in[axis] =
+         NumPointsForTessFactor(m->odd_in[axis], inside_fxp[axis]);
+      int pointCountMin = m->odd_in[axis] ? 4 : 3;
+      m->n_in[axis] = max(pointCountMin, m->n_in[axis]);
+   }
+
+   num_points += (m->n_in[U] - 2) * (m->n_in[V] - 2);
+   m->num_points = num_points;
+
+   if (p->points_mode) {
+      m->num_indices = num_points;
+      return;
+   }
+
+   /* Connectivity index count, as in poly_tess_quad_process */
+   int numPointRowsToCenter[QUAD_AXES] = {
+      (m->n_in[U] + 1) >> 1,
+      (m->n_in[V] + 1) >> 1,
+   };
+   int numRings = min(numPointRowsToCenter[U], numPointRowsToCenter[V]);
+   int OuterPoints = m->n_out[0] + m->n_out[1] + m->n_out[2] + m->n_out[3];
+   int InnerPoints = m->n_in[U] + m->n_in[V];
+   int NumIndices = (OuterPoints * 3) + (12 * numRings * InnerPoints) -
+                    (InnerPoints * 18) - (24 * numRings * (numRings - 1));
+
+   bool U_major = (m->n_in[U] > m->n_in[V]);
+   unsigned M = U_major ? U : V;
+   unsigned mm = U_major ? V : U;
+
+   if (m->odd_in[mm]) {
+      NumIndices += 12 * ((m->n_in[M] >> 1) - (m->n_in[mm] >> 1));
+      NumIndices += (m->odd_in[M] ? 6 : 12);
+   }
+
+   m->num_indices = NumIndices;
+}
+
+static inline void
+poly_tess_quad_point_at(private const struct poly_tess_quad_meta *m,
+                        int ord,
+                        FXP *out_u, FXP *out_v)
+{
+   /* Exterior ring */
+   for (int edge = 0; edge < QUAD_EDGES; edge++) {
+      int len = m->n_out[edge] - 1;
+      if (ord < len) {
+         int odd = edge & 0x1;
+         int endPoint = len;
+         int q = ((edge == 1) || (edge == 2)) ? ord : endPoint - ord;
+         FXP fxp = PlacePointIn1D(&m->out_ctx[edge], m->odd_out[edge], q);
+         *out_u = odd ? fxp : ((edge == 2) ? FXP_ONE : 0);
+         *out_v = odd ? ((edge == 3) ? FXP_ONE : 0) : fxp;
+         return;
+      }
+      ord -= len;
+   }
+
+   /* Interior rings */
+   int minIn = min(m->n_in[U], m->n_in[V]);
+   int numRings = minIn >> 1;
+
+   for (int ring = 1; ring < numRings; ring++) {
+      int startPoint = ring;
+      int endPoint[QUAD_AXES] = {m->n_in[U] - 1 - startPoint,
+                                 m->n_in[V] - 1 - startPoint};
+
+      for (int edge = 0; edge < QUAD_EDGES; edge++) {
+         int odd0 = edge & 0x1;
+         int odd1 = ((edge + 1) & 0x1);
+         int len = endPoint[odd1] - startPoint;
+
+         if (ord < len) {
+            int p = startPoint + ord;
+            int perpAxisPoint = (edge < 2) ? startPoint : endPoint[odd0];
+            FXP fxpPerp = PlacePointIn1D(&m->in_ctx[odd0], m->odd_in[odd0],
+                                         perpAxisPoint);
+            int q = ((edge == 1) || (edge == 2))
+                       ? p
+                       : endPoint[odd1] - (p - startPoint);
+            FXP fxp = PlacePointIn1D(&m->in_ctx[odd1], m->odd_in[odd1], q);
+            *out_u = odd1 ? fxpPerp : fxp;
+            *out_v = odd1 ? fxp : fxpPerp;
+            return;
+         }
+         ord -= len;
+      }
+   }
+
+   /* Degenerate centre row */
+   if ((m->n_in[U] > m->n_in[V]) && !m->odd_in[V]) {
+      int startPoint = numRings;
+      int p = startPoint + ord;
+      *out_u = PlacePointIn1D(&m->in_ctx[U], m->odd_in[U], p);
+      *out_v = FXP_ONE_HALF;
+   } else {
+      int startPoint = numRings;
+      int endPoint = m->n_in[V] - 1 - startPoint;
+      int p = endPoint - ord;
+      *out_u = FXP_ONE_HALF;
+      *out_v = PlacePointIn1D(&m->in_ctx[V], m->odd_in[V], p);
+   }
+}
+
+static inline void
+poly_tess_quad_triangle_at(private const struct poly_tess_quad_meta *m,
+                           int ord,
+                           struct poly_tess_tri3 *tri)
+{
+   int numPointRowsToCenter[QUAD_AXES] = {
+      (m->n_in[U] + 1) >> 1,
+      (m->n_in[V] + 1) >> 1,
+   };
+   int numRings = min(numPointRowsToCenter[U], numPointRowsToCenter[V]);
+   int degenerate[QUAD_AXES] = {
+      !m->odd_in[V] ? numPointRowsToCenter[V] - 1 : -1,
+      !m->odd_in[U] ? numPointRowsToCenter[U] - 1 : -1,
+   };
+
+   int insideBaseOffset_ = m->inside_base;
+   int outsideBaseOffset = 0;
+   int nOut_[QUAD_EDGES] = {m->n_out[0], m->n_out[1], m->n_out[2], m->n_out[3]};
+
+   struct CHWTessellator ctx = {0};
+
+   for (int ring = 1; ring < numRings; ring++) {
+      int numPointsForInsideEdge[QUAD_AXES] = {
+         m->n_in[U] - 2 * ring,
+         m->n_in[V] - 2 * ring,
+      };
+      int edge0Inside = insideBaseOffset_;
+      int edge0Outside = outsideBaseOffset;
+
+      for (int edge = 0; edge < QUAD_EDGES; edge++) {
+         int odd = (edge + 1) & 0x1;
+         int numTriangles = numPointsForInsideEdge[odd] + nOut_[edge] - 2;
+         int insideBase, outsideBase;
+
+         ctx.bUsingPatchedIndices = false;
+         ctx.bUsingPatchedIndices2 = false;
+
+         if (edge == 3) {
+            if (ring == degenerate[odd]) {
+               ctx.IndexPatchCtx2.baseIndexToInvert = insideBaseOffset_ + 1;
+               ctx.IndexPatchCtx2.cornerCaseBadValue =
+                  outsideBaseOffset + nOut_[edge] - 1;
+               ctx.IndexPatchCtx2.cornerCaseReplacementValue = edge0Outside;
+               ctx.IndexPatchCtx2.indexInversionEndPoint =
+                  (ctx.IndexPatchCtx2.baseIndexToInvert << 1) - 1;
+               insideBase = ctx.IndexPatchCtx2.baseIndexToInvert;
+               outsideBase = outsideBaseOffset;
+               ctx.bUsingPatchedIndices2 = true;
+            } else {
+               ctx.IndexPatchCtx.insidePointIndexDeltaToRealValue =
+                  insideBaseOffset_;
+               ctx.IndexPatchCtx.insidePointIndexBadValue =
+                  numPointsForInsideEdge[odd] - 1;
+               ctx.IndexPatchCtx.insidePointIndexReplacementValue =
+                  edge0Inside;
+               ctx.IndexPatchCtx.outsidePointIndexPatchBase =
+                  ctx.IndexPatchCtx.insidePointIndexBadValue + 1;
+               ctx.IndexPatchCtx.outsidePointIndexDeltaToRealValue =
+                  outsideBaseOffset -
+                  ctx.IndexPatchCtx.outsidePointIndexPatchBase;
+               ctx.IndexPatchCtx.outsidePointIndexBadValue =
+                  ctx.IndexPatchCtx.outsidePointIndexPatchBase +
+                  nOut_[edge] - 1;
+               ctx.IndexPatchCtx.outsidePointIndexReplacementValue =
+                  edge0Outside;
+               insideBase = 0;
+               outsideBase = ctx.IndexPatchCtx.outsidePointIndexPatchBase;
+               ctx.bUsingPatchedIndices = true;
+            }
+         } else if ((edge == 2) && (ring == degenerate[odd])) {
+            ctx.IndexPatchCtx2.baseIndexToInvert = insideBaseOffset_;
+            ctx.IndexPatchCtx2.cornerCaseBadValue = -1;
+            ctx.IndexPatchCtx2.cornerCaseReplacementValue = -1;
+            ctx.IndexPatchCtx2.indexInversionEndPoint =
+               ctx.IndexPatchCtx2.baseIndexToInvert << 1;
+            insideBase = ctx.IndexPatchCtx2.baseIndexToInvert;
+            outsideBase = outsideBaseOffset;
+            ctx.bUsingPatchedIndices2 = true;
+         } else {
+            insideBase = insideBaseOffset_;
+            outsideBase = outsideBaseOffset;
+         }
+
+         if (ord < numTriangles) {
+            if (ring == 1) {
+               poly_tess_stitch_transition_at(
+                  insideBase, m->in_ctx[odd].numHalfTessFactorPoints,
+                  m->odd_in[odd], outsideBase,
+                  m->out_ctx[edge].numHalfTessFactorPoints, m->odd_out[edge],
+                  ord, tri);
+            } else {
+               poly_tess_stitch_regular_at(true, DIAGONALS_MIRRORED,
+                                           numPointsForInsideEdge[odd],
+                                           insideBase, outsideBase, ord, tri);
+            }
+            for (int k = 0; k < 3; k++)
+               tri->i[k] = PatchIndexValue(&ctx, tri->i[k]);
+            return;
+         }
+         ord -= numTriangles;
+
+         outsideBaseOffset += nOut_[edge] - 1;
+         if ((edge == 2) && (ring == degenerate[odd]))
+            insideBaseOffset_ -= numPointsForInsideEdge[odd] - 1;
+         else
+            insideBaseOffset_ += numPointsForInsideEdge[odd] - 1;
+         nOut_[edge] = numPointsForInsideEdge[odd];
+      }
+   }
+
+   /* Centre strip */
+   ctx.bUsingPatchedIndices = false;
+   ctx.bUsingPatchedIndices2 = true;
+
+   if ((m->n_in[U] > m->n_in[V]) && m->odd_in[V]) {
+      int stripNumQuads = (((m->n_in[U] >> 1) - (m->n_in[V] >> 1)) << 1) +
+                          (m->odd_in[U] ? 1 : 2);
+      ctx.IndexPatchCtx2.baseIndexToInvert =
+         outsideBaseOffset + stripNumQuads + 2;
+      ctx.IndexPatchCtx2.cornerCaseBadValue =
+         ctx.IndexPatchCtx2.baseIndexToInvert;
+      ctx.IndexPatchCtx2.cornerCaseReplacementValue = outsideBaseOffset;
+      ctx.IndexPatchCtx2.indexInversionEndPoint =
+         ctx.IndexPatchCtx2.baseIndexToInvert +
+         ctx.IndexPatchCtx2.baseIndexToInvert + stripNumQuads;
+
+      poly_tess_stitch_regular_at(false, DIAGONALS_INSIDE_TO_OUTSIDE,
+                                  stripNumQuads + 1,
+                                  ctx.IndexPatchCtx2.baseIndexToInvert,
+                                  outsideBaseOffset + 1, ord, tri);
+   } else {
+      int stripNumQuads = (((m->n_in[V] >> 1) - (m->n_in[U] >> 1)) << 1) +
+                          (m->odd_in[V] ? 1 : 2);
+      ctx.IndexPatchCtx2.baseIndexToInvert =
+         outsideBaseOffset + stripNumQuads + 1;
+      ctx.IndexPatchCtx2.cornerCaseBadValue = -1;
+      ctx.IndexPatchCtx2.cornerCaseReplacementValue = -1;
+      ctx.IndexPatchCtx2.indexInversionEndPoint =
+         ctx.IndexPatchCtx2.baseIndexToInvert +
+         ctx.IndexPatchCtx2.baseIndexToInvert + stripNumQuads;
+
+      DIAGONALS diag = m->odd_in[V]
+                          ? DIAGONALS_INSIDE_TO_OUTSIDE_EXCEPT_MIDDLE
+                          : DIAGONALS_INSIDE_TO_OUTSIDE;
+      poly_tess_stitch_regular_at(false, diag, stripNumQuads + 1,
+                                  ctx.IndexPatchCtx2.baseIndexToInvert,
+                                  outsideBaseOffset, ord, tri);
+   }
+
+   for (int k = 0; k < 3; k++)
+      tri->i[k] = PatchIndexValue(&ctx, tri->i[k]);
+}
+
+/* ---- Triangles -------------------------------------------------------- */
+
+struct poly_tess_tri_meta {
+   bool culled;
+   bool special_min;
+   bool odd_out[TRI_EDGES];
+   bool odd_in;
+   struct TESS_FACTOR_CONTEXT out_ctx[TRI_EDGES];
+   struct TESS_FACTOR_CONTEXT in_ctx;
+   int n_out[TRI_EDGES];
+   int n_in;
+   int inside_base;
+   int num_points;
+   int num_indices;
+};
+
+static inline void
+poly_tess_tri_meta_compute(constant struct poly_tess_params *p,
+                           uint32_t patch,
+                           private struct poly_tess_tri_meta *m)
+{
+   enum poly_tess_partitioning partitioning = p->partitioning;
+
+   global float *factors = tess_factors(p, patch);
+   float tessFactor_Ueq0 = factors[0];
+   float tessFactor_Veq0 = factors[1];
+   float tessFactor_Weq0 = factors[2];
+   float inside_f = factors[4];
+
+   *m = (struct poly_tess_tri_meta){0};
+
+   if (!(tessFactor_Ueq0 > 0) || !(tessFactor_Veq0 > 0) ||
+       !(tessFactor_Weq0 > 0)) {
+      m->culled = true;
+      return;
+   }
+
+   tessFactor_Ueq0 = clamp_factor(tessFactor_Ueq0, partitioning, 0);
+   tessFactor_Veq0 = clamp_factor(tessFactor_Veq0, partitioning, 0);
+   tessFactor_Weq0 = clamp_factor(tessFactor_Weq0, partitioning, 0);
+
+   float maxf = max(max(tessFactor_Ueq0, tessFactor_Veq0), tessFactor_Weq0);
+   inside_f = clamp_factor(inside_f, partitioning, maxf);
+
+   float outside_f[TRI_EDGES] = {tessFactor_Ueq0, tessFactor_Veq0,
+                                 tessFactor_Weq0};
+
+   if (partitioning == POLY_TESS_PARTITIONING_INTEGER) {
+      for (int edge = 0; edge < TRI_EDGES; edge++)
+         m->odd_out[edge] = isOdd(outside_f[edge]);
+      m->odd_in = isOdd(inside_f) && (1.0f != inside_f);
+   } else {
+      bool odd = (partitioning == POLY_TESS_PARTITIONING_FRACTIONAL_ODD);
+      for (int edge = 0; edge < TRI_EDGES; edge++)
+         m->odd_out[edge] = odd;
+      m->odd_in = odd;
+   }
+
+   FXP outside_fxp[TRI_EDGES];
+   for (int edge = 0; edge < TRI_EDGES; edge++)
+      outside_fxp[edge] = floatToFixed(outside_f[edge]);
+   FXP inside_fxp = floatToFixed(inside_f);
+
+   if (partitioning != POLY_TESS_PARTITIONING_FRACTIONAL_EVEN) {
+      if ((FXP_ONE == inside_fxp) && (FXP_ONE == outside_fxp[Ueq0]) &&
+          (FXP_ONE == outside_fxp[Veq0]) && (FXP_ONE == outside_fxp[Weq0])) {
+         m->special_min = true;
+         return;
+      }
+   }
+
+   for (int edge = 0; edge < TRI_EDGES; edge++)
+      ComputeTessFactorCtx(m->odd_out[edge], outside_fxp[edge],
+                           &m->out_ctx[edge]);
+   ComputeTessFactorCtx(m->odd_in, inside_fxp, &m->in_ctx);
+
+   int num_points = 0;
+   for (int edge = 0; edge < TRI_EDGES; edge++) {
+      m->n_out[edge] =
+         NumPointsForTessFactor(m->odd_out[edge], outside_fxp[edge]);
+      num_points += m->n_out[edge];
+   }
+   num_points -= 3;
+   m->inside_base = num_points;
+
+   m->n_in = NumPointsForTessFactor(m->odd_in, inside_fxp);
+   {
+      int pointCountMin = m->odd_in ? 4 : 3;
+      m->n_in = max(pointCountMin, m->n_in);
+   }
+
+   {
+      int interiorRings = (m->n_in >> 1) - 1;
+      int even = m->odd_in ? 0 : 1;
+      num_points += TRI_EDGES * (interiorRings * (interiorRings + even)) + even;
+   }
+   m->num_points = num_points;
+
+   if (p->points_mode) {
+      m->num_indices = num_points;
+      return;
+   }
+
+   int numRings = ((m->n_in + 1) >> 1);
+   int OuterPoints = m->n_out[0] + m->n_out[1] + m->n_out[2];
+   int numRings18 = numRings * 18;
+   int NumIndices = ((numRings18 - 27) * m->n_in) + (3 * OuterPoints) -
+                    (numRings18 * (numRings - 1)) + (m->odd_in ? 3 : 0);
+   m->num_indices = NumIndices;
+}
+
+static inline void
+poly_tess_tri_point_at(private const struct poly_tess_tri_meta *m,
+                       int ord,
+                       FXP *out_u, FXP *out_v)
+{
+   for (int edge = 0; edge < TRI_EDGES; edge++) {
+      int len = m->n_out[edge] - 1;
+      if (ord < len) {
+         int odd = edge & 0x1;
+         int endPoint = len;
+         int q = odd ? ord : endPoint - ord;
+         FXP fxp = PlacePointIn1D(&m->out_ctx[edge], m->odd_out[edge], q);
+         *out_u = (edge == 0) ? 0 : fxp;
+         *out_v = (edge == 0) ? fxp : (edge == 2) ? FXP_ONE - fxp : 0;
+         return;
+      }
+      ord -= len;
+   }
+
+   int numRings = (m->n_in >> 1);
+
+   for (int ring = 1; ring < numRings; ring++) {
+      int startPoint = ring;
+      int endPoint = m->n_in - 1 - startPoint;
+      int len = endPoint - startPoint;
+
+      FXP fxpPerp = PlacePointIn1D(&m->in_ctx, m->odd_in, startPoint);
+      fxpPerp *= FXP_TWO_THIRDS;
+      fxpPerp = (fxpPerp + FXP_ONE_HALF) >> FXP_FRACTION_BITS;
+
+      for (int edge = 0; edge < TRI_EDGES; edge++) {
+         if (ord < len) {
+            int odd = edge & 0x1;
+            int p = startPoint + ord;
+            int q = odd ? p : endPoint - (p - startPoint);
+            FXP fxp = PlacePointIn1D(&m->in_ctx, m->odd_in, q);
+            FXP tmp = fxp - (fxpPerp + 1) / 2;
+            *out_u = edge > 0 ? tmp : fxpPerp;
+            *out_v = edge == 0 ? tmp
+                               : edge == 1 ? fxpPerp
+                                           : FXP_ONE - tmp - fxpPerp;
+            return;
+         }
+         ord -= len;
+      }
+   }
+
+   *out_u = FXP_ONE_THIRD;
+   *out_v = FXP_ONE_THIRD;
+}
+
+static inline void
+poly_tess_tri_triangle_at(private const struct poly_tess_tri_meta *m,
+                          int ord,
+                          struct poly_tess_tri3 *tri)
+{
+   int numRings = ((m->n_in + 1) >> 1);
+   int insideOffset = m->inside_base;
+   int outsideEdgePointBaseOffset = 0;
+
+   struct CHWTessellator ctx = {0};
+
+   for (int ring = 1; ring < numRings; ring++) {
+      int numPointsForInsideEdge = m->n_in - 2 * ring;
+      int edge0Inside = insideOffset;
+      int edge0Outside = outsideEdgePointBaseOffset;
+
+      for (int edge = 0; edge < TRI_EDGES; edge++) {
+         int outsidePoints =
+            ring == 1 ? m->n_out[edge] : (numPointsForInsideEdge + 2);
+         int numTriangles = numPointsForInsideEdge + outsidePoints - 2;
+         int insideBase, outsideBase;
+
+         ctx.bUsingPatchedIndices = false;
+         ctx.bUsingPatchedIndices2 = false;
+
+         if (edge == 2) {
+            ctx.IndexPatchCtx.insidePointIndexDeltaToRealValue =
+               insideOffset;
+            ctx.IndexPatchCtx.insidePointIndexBadValue =
+               numPointsForInsideEdge - 1;
+            ctx.IndexPatchCtx.insidePointIndexReplacementValue =
+               edge0Inside;
+            ctx.IndexPatchCtx.outsidePointIndexPatchBase =
+               ctx.IndexPatchCtx.insidePointIndexBadValue + 1;
+            ctx.IndexPatchCtx.outsidePointIndexDeltaToRealValue =
+               outsideEdgePointBaseOffset -
+               ctx.IndexPatchCtx.outsidePointIndexPatchBase;
+            ctx.IndexPatchCtx.outsidePointIndexBadValue =
+               ctx.IndexPatchCtx.outsidePointIndexPatchBase + outsidePoints -
+               1;
+            ctx.IndexPatchCtx.outsidePointIndexReplacementValue =
+               edge0Outside;
+            ctx.bUsingPatchedIndices = true;
+            insideBase = 0;
+            outsideBase = ctx.IndexPatchCtx.outsidePointIndexPatchBase;
+         } else {
+            insideBase = insideOffset;
+            outsideBase = outsideEdgePointBaseOffset;
+         }
+
+         if (ord < numTriangles) {
+            if (ring == 1) {
+               poly_tess_stitch_transition_at(
+                  insideBase, m->in_ctx.numHalfTessFactorPoints, m->odd_in,
+                  outsideBase, m->out_ctx[edge].numHalfTessFactorPoints,
+                  m->odd_out[edge], ord, tri);
+            } else {
+               poly_tess_stitch_regular_at(true, DIAGONALS_MIRRORED,
+                                           numPointsForInsideEdge, insideBase,
+                                           outsideBase, ord, tri);
+            }
+            for (int k = 0; k < 3; k++)
+               tri->i[k] = PatchIndexValue(&ctx, tri->i[k]);
+            return;
+         }
+         ord -= numTriangles;
+
+         outsideEdgePointBaseOffset += outsidePoints - 1;
+         insideOffset += numPointsForInsideEdge - 1;
+      }
+   }
+
+   /* Centre triangle */
+   tri->i[0] = outsideEdgePointBaseOffset;
+   tri->i[1] = outsideEdgePointBaseOffset + 1;
+   tri->i[2] = outsideEdgePointBaseOffset + 2;
+}
+
+/* ---- Isolines --------------------------------------------------------- */
+
+struct poly_tess_iso_meta {
+   bool culled;
+   struct TESS_FACTOR_CONTEXT density_ctx;
+   struct TESS_FACTOR_CONTEXT detail_ctx;
+   bool density_odd;
+   bool detail_odd;
+   int num_lines;
+   int points_per_line;
+   int num_points;
+   int num_indices;
+};
+
+static inline void
+poly_tess_iso_meta_compute(constant struct poly_tess_params *p,
+                           uint32_t patch,
+                           private struct poly_tess_iso_meta *m)
+{
+   enum poly_tess_partitioning partitioning = p->partitioning;
+
+   global float *factors = tess_factors(p, patch);
+   float density = factors[0];
+   float detail = factors[1];
+
+   *m = (struct poly_tess_iso_meta){0};
+
+   if (!(density > 0) || !(detail > 0)) {
+      m->culled = true;
+      return;
+   }
+
+   density = clamp(density, POLY_TESS_MIN_ISOLINE_DENSITY_TESSELLATION_FACTOR,
+                   POLY_TESS_MAX_ISOLINE_DENSITY_TESSELLATION_FACTOR);
+   detail = clamp_factor(detail, partitioning, 0);
+
+   if (partitioning == POLY_TESS_PARTITIONING_INTEGER)
+      m->detail_odd = isOdd(detail);
+   else
+      m->detail_odd = (partitioning == POLY_TESS_PARTITIONING_FRACTIONAL_ODD);
+
+   FXP fxpDetail = floatToFixed(detail);
+   ComputeTessFactorCtx(m->detail_odd, fxpDetail, &m->detail_ctx);
+   m->points_per_line = NumPointsForTessFactor(m->detail_odd, fxpDetail);
+
+   density = ceil(density);
+   m->density_odd = isOdd(density);
+   FXP fxpDensity = floatToFixed(density);
+   ComputeTessFactorCtx(m->density_odd, fxpDensity, &m->density_ctx);
+
+   m->num_lines = NumPointsForTessFactor(m->density_odd, fxpDensity) - 1;
+   m->num_points = m->points_per_line * m->num_lines;
+   m->num_indices = p->points_mode
+                       ? m->num_points
+                       : m->num_lines * (m->points_per_line - 1) * 2;
+}
+
+static inline void
+poly_tess_iso_point_at(private const struct poly_tess_iso_meta *m,
+                       int ord,
+                       FXP *out_u, FXP *out_v)
+{
+   int line = ord / m->points_per_line;
+   int point = ord % m->points_per_line;
+
+   *out_u = PlacePointIn1D(&m->detail_ctx, m->detail_odd, point);
+   *out_v = PlacePointIn1D(&m->density_ctx, m->density_odd, line);
+}
+
+static inline void
+poly_tess_iso_triangle_at(private const struct poly_tess_iso_meta *m,
+                          int ord,
+                          struct poly_tess_tri3 *tri)
+{
+   /* Line segments: (i[k], i[k+1]) pairs packed in order */
+   int per_line = m->points_per_line - 1;
+   int line = ord / per_line;
+   int rem = ord % per_line;
+   int base = line * m->points_per_line + rem;
+
+   tri->i[0] = base;
+   tri->i[1] = base + 1;
+   tri->i[2] = 0;
+}
